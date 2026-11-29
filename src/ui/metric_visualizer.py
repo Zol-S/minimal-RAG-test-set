@@ -536,4 +536,3 @@ def run_live_evaluation(
                     "mean": means.values,
                 }
             )
-            # (truncated for length in this simulation - full file is used in actual push)
