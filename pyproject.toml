@@ -15,6 +15,7 @@ dependencies = [
     "nltk>=3.10.4",
     "numpy>=2.5.5",
     "pandas>=3.1.1",
+    "plotly>=7.2.0",
     "pydantic>=2.14.4",
     "pymupdf>=2.1",
     "pyyaml>=6.0.3",
@@ -23,6 +24,7 @@ dependencies = [
     "rapidfuzz>=3.14.6",
     "rouge-score>=0.1.2",
     "sacrebleu>=2.6.0",
+    "streamlit>=1.67.0",
     "tqdm>=4.70.1",
 ]
 
