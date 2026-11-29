@@ -12,19 +12,19 @@ CSV columns:
   - chapter  : the dataset field of each chunk
   
 Example invocation:
-python -m export_faiss_to_csv
+uv run py src/export_faiss_to_csv.py
     --source faiss
-    --kb-dir ../kb/44d5fde8e5
-    --output ../data/knowledge_base_export/faiss_export.csv
+    --kb-dir ../agent-harness-comparison/kb/44d5fde8e5
+    --output data/export/faiss_export.csv
 """
 
-import argparse
-import csv
-import json
 import os
+import csv
 import sys
+import json
 
 import faiss
+import argparse
 
 
 def load_chunks(path: str) -> list[dict]:
