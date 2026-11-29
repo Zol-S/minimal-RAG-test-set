@@ -278,16 +278,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Prefer core.Helper.Log if present, else plain write
-    try:
-        from core.Helper import Log
-
-        with Log.save_file(str(out_path)) as filename:
-            result_df.to_csv(filename, index=False, quoting=1)
-        print(f"[info] Wrote enriched CSV → {out_path}")
-    except Exception:
-        result_df.to_csv(out_path, index=False, quoting=1)
-        print(f"[info] Wrote enriched CSV → {out_path}")
+    result_df.to_csv(out_path, index=False, quoting=1)
+    print(f"[info] Wrote enriched CSV → {out_path}")
 
     # Summary
     skip_suffixes = (
