@@ -348,12 +348,25 @@ def perform_content_sampling(
 # ===========================================================================
 
 GENERIC_PROMPT = """
-You will be provided instruction on how to create a question. Generate a question and the answer to the question in JSON format, like this:
+You will be given an instruction that describes the type of question to generate, and a context (one or more text chunks).
 
-{{
-    "question": <question generated from context>,
-    "answer": <answer comes here>
-}}
+Your task is to generate exactly one question–answer pair that is strictly and fully answerable from the provided context alone.
+
+Hard constraints (must all be satisfied):
+1. The question must be about the substantive content of the context (facts, claims, relationships, processes, numbers, definitions, etc.).
+2. The question must NOT refer to the document itself, its structure, or its presentation. Forbidden topics include (but are not limited to):
+   - page numbers, section numbers, headings, titles of the document
+   - “what is written on…”, “what appears on page…”, “according to the text…”, “the document says…”
+   - the existence, length, or location of the context itself
+3. The answer must be directly supported by the context. Do not invent, extrapolate, or use external knowledge.
+4. Prefer questions that require understanding or connecting information rather than simple keyword lookup, unless the instruction specifically asks for a simpler type.
+5. Output ONLY valid JSON in the exact format below. No extra text, no markdown, no explanations.
+
+Output format:
+{
+  "question": "<question generated strictly from the content of the context>",
+  "answer": "<concise answer that can be verified from the context>"
+}
 
 Instruction: {instruction}
 
