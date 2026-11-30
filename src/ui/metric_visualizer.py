@@ -419,18 +419,34 @@ def render_type_metric_chart(df: pd.DataFrame, key_prefix: str = "live") -> None
     )
 
 
-def render_moe_panel(n: int, confidence: float, key_prefix: str = "live") -> None:
-    """Show current worst-case margin of error for the selected confidence level."""
-    moe = margin_of_error(n, confidence)
+def render_moe_panel(n: int, confidence: float, key_prefix: str = "live") -> float:
+    """Show current worst-case margin of error; confidence slider sits directly below.
+    Returns the (possibly updated) confidence level from the slider.
+    """
+    if "moe_confidence" not in st.session_state:
+        st.session_state["moe_confidence"] = confidence
+    moe = margin_of_error(n, st.session_state["moe_confidence"])
     st.subheader("Margin of error (worst-case σ = 0.5)")
     st.caption(
         "Assumes scores in [0, 1] and the most pessimistic standard deviation (0.5). "
-        f"MoE = z · 0.5 / √n  at the selected confidence level."
+        "MoE = z · 0.5 / √n  at the selected confidence level."
     )
     c1, c2, c3 = st.columns(3)
     c1.metric("Processed rows (n)", n)
-    c2.metric("Confidence level", f"{confidence * 100:.0f}%")
+    c2.metric("Confidence level", f"{st.session_state['moe_confidence'] * 100:.0f}%")
     c3.metric("Margin of error (±)", f"{moe:.4f}" if not np.isnan(moe) else "—")
+
+    # Confidence control lives directly under the MoE metrics (main area)
+    new_conf = st.select_slider(
+        "Confidence level (MoE)",
+        options=[0.80, 0.90, 0.95, 0.98, 0.99],
+        value=st.session_state["moe_confidence"],
+        format_func=lambda x: f"{x * 100:.0f}%",
+        key=f"{key_prefix}_moe_conf",
+        help="Changes update the confidence level and margin of error shown above.",
+    )
+    st.session_state["moe_confidence"] = float(new_conf)
+    return float(new_conf)
 
 
 # ---------------------------------------------------------------------------
@@ -450,10 +466,9 @@ def run_live_evaluation(
 
     progress_bar = st.progress(0.0, text="Starting evaluation…")
     status = st.empty()
+    moe_placeholder = st.empty()
     chart_placeholder = st.empty()
     latency_placeholder = st.empty()
-    type_placeholder = st.empty()
-    moe_placeholder = st.empty()
     log_placeholder = st.empty()
 
     agent = AgentRunner(agent_cfg)
@@ -526,6 +541,11 @@ def run_live_evaluation(
             + list(END_TO_END_METRICS)
             and live_df[c].notna().any()
         ]
+        # MoE panel first (with confidence slider), then live means immediately below
+        conf_now = confidence
+        with moe_placeholder.container():
+            conf_now = render_moe_panel(done, confidence, key_prefix=f"live_{done}")
+
         if metric_cols:
             means = live_df[metric_cols].mean(numeric_only=True).sort_values(
                 ascending=False
@@ -536,28 +556,32 @@ def run_live_evaluation(
                     "mean": means.values,
                 }
             )
-            # Attach per-metric MoE for the current n
-            display["moe"] = margin_of_error(done, confidence)
+            # Attach per-metric MoE for the current n (uses live confidence)
+            display["moe"] = margin_of_error(done, conf_now)
             with chart_placeholder.container():
                 st.subheader("Live mean metric scores")
+                # Color by value: lower → dark blue, higher → lighter blue
                 fig = px.bar(
                     display,
                     x="metric",
                     y="mean",
                     error_y="moe",
+                    color="mean",
+                    color_continuous_scale=[
+                        [0.0, "rgb(8, 48, 107)"],   # dark blue (low)
+                        [0.5, "rgb(33, 113, 181)"],
+                        [1.0, "rgb(198, 219, 239)"],  # light blue (high)
+                    ],
                     title=f"Mean scores after {done} questions (± worst-case MoE)",
                     labels={"mean": "Mean score", "metric": "Metric"},
                     range_y=[0, 1.05],
+                    range_color=[0, 1],
                 )
-                fig.update_layout(xaxis_tickangle=-35, height=360)
+                fig.update_layout(xaxis_tickangle=-35, height=360, coloraxis_colorbar=dict(title="Mean"))
                 st.plotly_chart(fig, use_container_width=True, key=f"live_means_{done}")
 
         with latency_placeholder.container():
             render_latency_charts(live_df, key_prefix=f"live_{done}")
-        with type_placeholder.container():
-            render_type_metric_chart(live_df, key_prefix=f"live_{done}")
-        with moe_placeholder.container():
-            render_moe_panel(done, confidence, key_prefix=f"live_{done}")
 
     progress_bar.progress(1.0, text=f"Done — {n}/{n}")
     status.success(f"Finished evaluating {n} question(s).")
@@ -607,27 +631,6 @@ def main(default_questions: Optional[str] = None) -> None:
         value=str(PROJECT_ROOT / "configs" / "evaluation.yaml"),
     )
 
-    st.sidebar.subheader("Metrics")
-    # Initialise checkboxes from EvaluationConfig when possible
-    try:
-        eval_cfg_preview = EvaluationConfig.from_yaml(
-            Path(eval_cfg_path), base_dir=PROJECT_ROOT
-        )
-        enabled_from_cfg = set(eval_cfg_preview.enabled_metric_names())
-    except Exception:
-        enabled_from_cfg = set()
-
-    selected_metrics: List[str] = []
-    for key, label, hint, default_on in METRIC_CATALOG:
-        # Prefer config when it explicitly lists metrics; otherwise fall back to default_on
-        if enabled_from_cfg:
-            init = key in enabled_from_cfg
-        else:
-            init = default_on
-        help_txt = hint if hint else None
-        if st.sidebar.checkbox(label, value=init, key=f"m_{key}", help=help_txt):
-            selected_metrics.append(key)
-
     call_agent = st.sidebar.checkbox("Call agent on-the-fly", value=True)
     limit = st.sidebar.number_input(
         "Limit rows (0 = all remaining)",
@@ -652,14 +655,33 @@ def main(default_questions: Optional[str] = None) -> None:
         value="",
         help="If set, the result is written inside this directory using the same filename as the questions file.",
     )
-    confidence = st.sidebar.select_slider(
-        "Confidence level (MoE)",
-        options=[0.80, 0.90, 0.95, 0.98, 0.99],
-        value=0.95,
-        format_func=lambda x: f"{x * 100:.0f}%",
-    )
     question_col = st.sidebar.text_input("Question column", value="question")
     answer_col = st.sidebar.text_input("Answer / gold column", value="answer")
+
+    # Metrics last in the sidebar
+    st.sidebar.subheader("Metrics")
+    # Initialise checkboxes from EvaluationConfig when possible
+    try:
+        eval_cfg_preview = EvaluationConfig.from_yaml(
+            Path(eval_cfg_path), base_dir=PROJECT_ROOT
+        )
+        enabled_from_cfg = set(eval_cfg_preview.enabled_metric_names())
+    except Exception:
+        enabled_from_cfg = set()
+
+    selected_metrics: List[str] = []
+    for key, label, hint, default_on in METRIC_CATALOG:
+        # Prefer config when it explicitly lists metrics; otherwise fall back to default_on
+        if enabled_from_cfg:
+            init = key in enabled_from_cfg
+        else:
+            init = default_on
+        help_txt = hint if hint else None
+        if st.sidebar.checkbox(label, value=init, key=f"m_{key}", help=help_txt):
+            selected_metrics.append(key)
+
+    # Default confidence (overridable in main MoE panel once evaluation runs)
+    confidence = st.session_state.get("moe_confidence", 0.95)
 
     run_btn = st.sidebar.button("▶ Run evaluation", type="primary")
 
