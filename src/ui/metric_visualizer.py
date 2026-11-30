@@ -312,12 +312,15 @@ def render_latency_charts(df: pd.DataFrame, key_prefix: str = "live") -> None:
         return
 
     st.subheader("Latency over questions")
+    # Stable key so the checkbox does not change identity on every row and
+    # does not force a full evaluation restart when toggled mid-run.
     log_y = st.checkbox(
         "Logarithmic y-axis",
-        value=False,
-        key=f"{key_prefix}_lat_log_y",
+        value=st.session_state.get("lat_log_y", False),
+        key="lat_log_y",
         help="Toggle log scale on the latency axis (useful when values span orders of magnitude).",
     )
+    st.session_state["lat_log_y"] = bool(log_y)
     fig = go.Figure()
     for col, name, color in [
         ("agent_ms", "Agent call", "#1f77b4"),
@@ -344,7 +347,7 @@ def render_latency_charts(df: pd.DataFrame, key_prefix: str = "live") -> None:
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
         margin=dict(t=40, b=40),
     )
-    st.plotly_chart(fig, use_container_width=True, key=f"{key_prefix}_lat_line")
+    st.plotly_chart(fig, use_container_width=True, key="lat_line")
 
     # Mean / median table
     stats_rows = []
@@ -419,13 +422,17 @@ def render_type_metric_chart(df: pd.DataFrame, key_prefix: str = "live") -> None
     )
 
 
-def render_moe_panel(n: int, confidence: float, key_prefix: str = "live") -> float:
-    """Show current worst-case margin of error; confidence slider sits directly below.
-    Returns the (possibly updated) confidence level from the slider.
+def render_moe_metrics(n: int) -> float:
+    """Update the live MoE metric cards only (no interactive widgets).
+
+    Reads confidence from st.session_state["moe_confidence"] so the slider
+    can live outside the evaluation loop with a stable key.
+    Returns the current confidence level.
     """
     if "moe_confidence" not in st.session_state:
-        st.session_state["moe_confidence"] = confidence
-    moe = margin_of_error(n, st.session_state["moe_confidence"])
+        st.session_state["moe_confidence"] = 0.95
+    conf = float(st.session_state["moe_confidence"])
+    moe = margin_of_error(n, conf)
     st.subheader("Margin of error (worst-case σ = 0.5)")
     st.caption(
         "Assumes scores in [0, 1] and the most pessimistic standard deviation (0.5). "
@@ -433,17 +440,27 @@ def render_moe_panel(n: int, confidence: float, key_prefix: str = "live") -> flo
     )
     c1, c2, c3 = st.columns(3)
     c1.metric("Processed rows (n)", n)
-    c2.metric("Confidence level", f"{st.session_state['moe_confidence'] * 100:.0f}%")
+    c2.metric("Confidence level", f"{conf * 100:.0f}%")
     c3.metric("Margin of error (±)", f"{moe:.4f}" if not np.isnan(moe) else "—")
+    return conf
 
-    # Confidence control lives directly under the MoE metrics (main area)
+
+def render_moe_slider() -> float:
+    """Stable confidence slider (must be rendered outside the evaluation loop).
+
+    Using a fixed key prevents Streamlit from treating the control as a new
+    widget on every row, which previously caused full-script restarts.
+    """
+    if "moe_confidence" not in st.session_state:
+        st.session_state["moe_confidence"] = 0.95
     new_conf = st.select_slider(
         "Confidence level (MoE)",
         options=[0.80, 0.90, 0.95, 0.98, 0.99],
         value=st.session_state["moe_confidence"],
         format_func=lambda x: f"{x * 100:.0f}%",
-        key=f"{key_prefix}_moe_conf",
-        help="Changes update the confidence level and margin of error shown above.",
+        key="moe_conf",
+        help="Changes update the confidence level and margin of error. "
+             "Moving this while a run is in progress will interrupt the evaluation.",
     )
     st.session_state["moe_confidence"] = float(new_conf)
     return float(new_conf)
@@ -541,10 +558,10 @@ def run_live_evaluation(
             + list(END_TO_END_METRICS)
             and live_df[c].notna().any()
         ]
-        # MoE panel first (with confidence slider), then live means immediately below
-        conf_now = confidence
+        # Live MoE metrics only (no widgets) so the evaluation is not restarted
+        conf_now = float(st.session_state.get("moe_confidence", confidence))
         with moe_placeholder.container():
-            conf_now = render_moe_panel(done, confidence, key_prefix=f"live_{done}")
+            conf_now = render_moe_metrics(done)
 
         if metric_cols:
             means = live_df[metric_cols].mean(numeric_only=True).sort_values(
@@ -578,7 +595,7 @@ def run_live_evaluation(
                     range_color=[0, 1],
                 )
                 fig.update_layout(xaxis_tickangle=-35, height=360, coloraxis_colorbar=dict(title="Mean"))
-                st.plotly_chart(fig, use_container_width=True, key=f"live_means_{done}")
+                st.plotly_chart(fig, use_container_width=True, key="live_means")
 
         with latency_placeholder.container():
             render_latency_charts(live_df, key_prefix=f"live_{done}")
@@ -612,6 +629,12 @@ def main(default_questions: Optional[str] = None) -> None:
         '<p class="sub-header">Call agent → score metrics → live progress & charts</p>',
         unsafe_allow_html=True,
     )
+
+    # Guard against mid-run widget interactions restarting the evaluation.
+    if "is_running" not in st.session_state:
+        st.session_state["is_running"] = False
+    if "moe_confidence" not in st.session_state:
+        st.session_state["moe_confidence"] = 0.95
 
     # ---- Sidebar ----
     st.sidebar.header("Data & run controls")
@@ -680,10 +703,19 @@ def main(default_questions: Optional[str] = None) -> None:
         if st.sidebar.checkbox(label, value=init, key=f"m_{key}", help=help_txt):
             selected_metrics.append(key)
 
-    # Default confidence (overridable in main MoE panel once evaluation runs)
-    confidence = st.session_state.get("moe_confidence", 0.95)
+    # Confidence slider lives in the main area with a stable key so it does not
+    # change identity on every evaluated row (which previously restarted the run).
+    with st.expander("Margin of error settings", expanded=False):
+        confidence = render_moe_slider()
+    confidence = float(st.session_state.get("moe_confidence", 0.95))
 
-    run_btn = st.sidebar.button("▶ Run evaluation", type="primary")
+    run_btn = st.sidebar.button(
+        "▶ Run evaluation",
+        type="primary",
+        disabled=st.session_state.get("is_running", False),
+    )
+    if st.session_state.get("is_running", False):
+        st.sidebar.warning("Evaluation in progress — wait for it to finish.")
 
     if not questions_path or not Path(questions_path).exists():
         st.info("Provide a valid path to a questions CSV in the sidebar.")
@@ -716,26 +748,15 @@ def main(default_questions: Optional[str] = None) -> None:
             existing_df = pd.read_csv(out_path)
             start_idx = len(existing_df)
             if start_idx >= len(df_full):
-                st.success(
-                    f"Output already complete ({start_idx} rows ≥ {len(df_full)} input rows). "
-                    "Nothing left to process."
-                )
-                st.dataframe(existing_df.head(20), use_container_width=True)
+                st.success("Output already contains all questions — nothing left to evaluate.")
+                st.session_state["live_results"] = existing_df
+                st.dataframe(existing_df.tail(20), use_container_width=True)
                 return
-            st.info(
-                f"Continuing from row {start_idx} "
-                f"({len(df_full) - start_idx} remaining in questions file)."
-            )
         except Exception as exc:
-            st.warning(
-                f"Could not read existing output for Continue: {exc}. Starting from the beginning."
-            )
+            st.warning(f"Could not read existing output for continue: {exc}")
             existing_df = None
             start_idx = 0
-    elif continue_run:
-        st.info("Continue checked but no existing output found; starting fresh.")
 
-    # Select rows to process
     questions_df = df_full.iloc[start_idx:].copy()
     if limit and limit > 0:
         questions_df = questions_df.head(int(limit)).copy()
@@ -774,15 +795,28 @@ def main(default_questions: Optional[str] = None) -> None:
         return
 
     # ---- Run ----
-    new_df = run_live_evaluation(
-        questions_df=questions_df,
-        agent_cfg=agent_cfg,
-        eval_cfg=eval_cfg,
-        call_agent=call_agent,
-        question_col=question_col,
-        answer_col=answer_col,
-        confidence=float(confidence),
-    )
+    # is_running flag prevents a second evaluation from being started if a
+    # widget interaction causes a script re-run while the first is still going.
+    if st.session_state.get("is_running", False):
+        st.warning(
+            "An evaluation is already in progress. "
+            "Wait for it to finish (or refresh the page to abort)."
+        )
+        return
+
+    st.session_state["is_running"] = True
+    try:
+        new_df = run_live_evaluation(
+            questions_df=questions_df,
+            agent_cfg=agent_cfg,
+            eval_cfg=eval_cfg,
+            call_agent=call_agent,
+            question_col=question_col,
+            answer_col=answer_col,
+            confidence=float(confidence),
+        )
+    finally:
+        st.session_state["is_running"] = False
 
     if existing_df is not None and len(existing_df) > 0:
         result_df = pd.concat([existing_df, new_df], ignore_index=True)
