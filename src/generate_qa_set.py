@@ -363,10 +363,10 @@ Hard constraints (must all be satisfied):
 5. Output ONLY valid JSON in the exact format below. No extra text, no markdown, no explanations.
 
 Output format:
-{
+{{
   "question": "<question generated strictly from the content of the context>",
   "answer": "<concise answer that can be verified from the context>"
-}
+}}
 
 Instruction: {instruction}
 
