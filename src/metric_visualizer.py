@@ -217,6 +217,54 @@ def mean_median_table(df: pd.DataFrame, cols: list[str], group_col: str = "type"
     return summary.reset_index()
 
 
+def overall_mean_median(df: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
+    """Overall (ungrouped) mean and median for the given columns."""
+    present = [c for c in cols if c in df.columns]
+    if not present:
+        return pd.DataFrame()
+    rows = []
+    for c in present:
+        s = df[c].dropna()
+        if s.empty:
+            continue
+        rows.append(
+            {
+                "metric": c,
+                "mean": round(float(s.mean()), 3),
+                "median": round(float(s.median()), 3),
+                "n": int(s.count()),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def create_histogram(df: pd.DataFrame, metric: str, title: str | None = None):
+    """Simple histogram for a single numeric column."""
+    if metric not in df.columns:
+        return go.Figure()
+    s = df[metric].dropna()
+    if s.empty:
+        return go.Figure()
+    fig = px.histogram(
+        s,
+        x=metric,
+        nbins=min(30, max(10, int(len(s) ** 0.5) * 2)),
+        title=title or f"Distribution of {metric}",
+        color_discrete_sequence=["#3498db"],
+    )
+    fig.update_layout(
+        xaxis_title=metric.replace("_", " ").title(),
+        yaxis_title="Count",
+        height=340,
+        showlegend=False,
+    )
+    # mean / median reference lines
+    mean_v, med_v = float(s.mean()), float(s.median())
+    fig.add_vline(x=mean_v, line_dash="dash", line_color="#e74c3c", annotation_text=f"mean={mean_v:.2f}")
+    fig.add_vline(x=med_v, line_dash="dot", line_color="#2ecc71", annotation_text=f"median={med_v:.2f}")
+    return fig
+
+
 def create_bar_by_type(df: pd.DataFrame, metric: str, title: str):
     means = df.groupby("type", observed=True)[metric].mean().reset_index()
     fig = px.bar(
@@ -427,6 +475,42 @@ def main(csv_path: str | None = None):
             f"{df_f['generation_llm_calls'].mean():.1f}" if "generation_llm_calls" in df_f else "—",
         )
 
+    # Overall mean / median for evaluation metrics + cost columns
+    all_eval_metrics = ret_m + gen_m + e2e_m
+    cost_cols = [
+        c
+        for c in [
+            "input_token_count",
+            "output_token_count",
+            "generation_input_tokens",
+            "generation_output_tokens",
+            "generation_latency_s",
+            "generation_llm_calls",
+            "elapsed_time",
+        ]
+        if c in df_f.columns
+    ]
+    # Optional tool-call style columns if present
+    tool_like = [c for c in df_f.columns if "tool" in c.lower() and "call" in c.lower()]
+    cost_cols = list(dict.fromkeys(cost_cols + tool_like))
+
+    st.subheader("Overall Mean / Median (all selected rows)")
+    col_a, col_b = st.columns(2)
+    with col_a:
+        st.caption("Evaluation metrics")
+        overall_eval = overall_mean_median(df_f, all_eval_metrics)
+        if not overall_eval.empty:
+            st.dataframe(overall_eval, use_container_width=True, hide_index=True)
+        else:
+            st.info("No evaluation metrics available.")
+    with col_b:
+        st.caption("Tokens, LLM/tool calls, latency")
+        overall_cost = overall_mean_median(df_f, cost_cols)
+        if not overall_cost.empty:
+            st.dataframe(overall_cost, use_container_width=True, hide_index=True)
+        else:
+            st.info("No cost / token columns available.")
+
     # ---- Tabs ----
     tab_overview, tab_ret, tab_gen, tab_e2e, tab_gen_cost, tab_explorer = st.tabs(
         [
@@ -443,7 +527,7 @@ def main(csv_path: str | None = None):
     # Overview
     # ------------------------------------------------------------------
     with tab_overview:
-        st.header("Average Scores by Question Type")
+        st.header("Average Scores by Question Type & Failure Mode")
 
         # Compact health per type
         st.subheader("Health Score per Question Type")
@@ -461,6 +545,38 @@ def main(csv_path: str | None = None):
             )
         health_by_type = pd.DataFrame(rows).set_index("type").round(3)
         st.dataframe(health_by_type, use_container_width=True)
+
+        # Stage-level mean/median of the metrics that belong to each failure mode
+        st.subheader("Mean / Median by Failure Mode Stage")
+        stage_rows = []
+        for stage_name, stage_metrics in [
+            ("Retrieval", ret_m),
+            ("Generation", gen_m),
+            ("End-to-end", e2e_m),
+        ]:
+            for m in stage_metrics:
+                if m not in df_f.columns:
+                    continue
+                s = df_f[m].dropna()
+                if s.empty:
+                    continue
+                stage_rows.append(
+                    {
+                        "stage": stage_name,
+                        "metric": m,
+                        "mean": round(float(s.mean()), 3),
+                        "median": round(float(s.median()), 3),
+                        "n": int(s.count()),
+                    }
+                )
+        if stage_rows:
+            st.dataframe(
+                pd.DataFrame(stage_rows),
+                use_container_width=True,
+                hide_index=True,
+            )
+        else:
+            st.info("No stage metrics available.")
 
         # Heatmap of the three health scores
         fig_h = px.imshow(
@@ -499,6 +615,17 @@ def main(csv_path: str | None = None):
                     key=f"overview_bar_{m}",
                 )
 
+        if key_metrics:
+            st.subheader("Key Metric Distributions")
+            cols_h = st.columns(3)
+            for i, m in enumerate(key_metrics):
+                with cols_h[i % 3]:
+                    st.plotly_chart(
+                        create_histogram(df_f, m, m.replace("_", " ").title()),
+                        use_container_width=True,
+                        key=f"overview_hist_{m}",
+                    )
+
     # ------------------------------------------------------------------
     # Retrieval
     # ------------------------------------------------------------------
@@ -519,7 +646,9 @@ def main(csv_path: str | None = None):
         if not ret_m:
             st.warning("No retrieval metrics found in the CSV.")
         else:
-            st.subheader("Mean / Median by Type")
+            st.subheader("Overall Mean / Median")
+            st.dataframe(overall_mean_median(df_f, ret_m), use_container_width=True, hide_index=True)
+            st.subheader("Mean / Median by Question Type")
             st.dataframe(mean_median_table(df_f, ret_m), use_container_width=True, hide_index=True)
 
             st.plotly_chart(
@@ -546,22 +675,23 @@ def main(csv_path: str | None = None):
                 )
 
             if rank_ret:
-                st.subheader("Ranking Metrics (corpus-level – constant across rows)")
-                # Show once
-                rank_vals = df_f[rank_ret].iloc[0]
-                rank_df = pd.DataFrame({"Metric": rank_vals.index, "Value": rank_vals.values.round(4)})
-                st.dataframe(rank_df, use_container_width=True, hide_index=True)
-                fig_rank = px.bar(
-                    rank_df,
-                    x="Metric",
-                    y="Value",
-                    title="Corpus Ranking Metrics",
-                    color="Value",
-                    color_continuous_scale="Viridis",
-                    text_auto=".3f",
+                st.subheader("Ranking Metrics")
+                st.plotly_chart(
+                    create_box_by_type(df_f, rank_ret, "Ranking Metrics Distribution"),
+                    use_container_width=True,
+                    key="ret_rank_box",
                 )
-                fig_rank.update_layout(xaxis_tickangle=-35, height=360, showlegend=False)
-                st.plotly_chart(fig_rank, use_container_width=True, key="ret_rank_bar")
+
+            # Individual bars
+            st.subheader("Per-Metric Breakdown")
+            cols = st.columns(3)
+            for i, m in enumerate(ret_m):
+                with cols[i % 3]:
+                    st.plotly_chart(
+                        create_bar_by_type(df_f, m, RETRIEVAL_METRICS.get(m, m)),
+                        use_container_width=True,
+                        key=f"ret_bar_{m}",
+                    )
 
     # ------------------------------------------------------------------
     # Generation
@@ -572,9 +702,10 @@ def main(csv_path: str | None = None):
             """
             | Metric | What a low score indicates |
             |--------|---------------------------|
-            | **Faithfulness** | Answer contains claims not supported by the context (hallucination) |
-            | **Response groundedness** | Answer is poorly grounded in the provided context |
-            | **Answer accuracy / Factual correctness** | Factual errors vs. ground truth |
+            | **Faithfulness** | Hallucinations / claims not supported by context |
+            | **Response groundedness** | Answer not grounded in retrieved context |
+            | **Answer accuracy** | Answer does not match the reference |
+            | **Factual correctness** | Factual errors relative to reference |
             | **BLEU / CHRF / ROUGE** | Low n-gram / character / LCS overlap with reference |
             """
         )
@@ -582,7 +713,9 @@ def main(csv_path: str | None = None):
         if not gen_m:
             st.warning("No generation metrics found in the CSV.")
         else:
-            st.subheader("Mean / Median by Type")
+            st.subheader("Overall Mean / Median")
+            st.dataframe(overall_mean_median(df_f, gen_m), use_container_width=True, hide_index=True)
+            st.subheader("Mean / Median by Question Type")
             st.dataframe(mean_median_table(df_f, gen_m), use_container_width=True, hide_index=True)
 
             st.plotly_chart(
@@ -594,15 +727,9 @@ def main(csv_path: str | None = None):
             llm_judge = [
                 m
                 for m in gen_m
-                if m
-                in (
-                    "faithfulness",
-                    "response_groundedness",
-                    "answer_accuracy",
-                    "factual_correctness",
-                )
+                if m in ("faithfulness", "response_groundedness", "answer_accuracy", "factual_correctness")
             ]
-            string_m = [m for m in gen_m if m not in llm_judge]
+            string_m = [m for m in gen_m if m.startswith(("metric_", "ragas_"))]
 
             if llm_judge:
                 st.subheader("LLM-as-a-Judge Metrics")
@@ -654,7 +781,9 @@ def main(csv_path: str | None = None):
         if not e2e_m:
             st.warning("No end-to-end metrics found in the CSV.")
         else:
-            st.subheader("Mean / Median by Type")
+            st.subheader("Overall Mean / Median")
+            st.dataframe(overall_mean_median(df_f, e2e_m), use_container_width=True, hide_index=True)
+            st.subheader("Mean / Median by Question Type")
             st.dataframe(mean_median_table(df_f, e2e_m), use_container_width=True, hide_index=True)
 
             st.plotly_chart(
@@ -701,10 +830,41 @@ def main(csv_path: str | None = None):
             ]
             if c in df_f.columns
         ]
+        tool_like = [c for c in df_f.columns if "tool" in c.lower() and "call" in c.lower()]
+        cost_cols = list(dict.fromkeys(cost_cols + tool_like))
 
         if cost_cols:
-            st.subheader("Mean / Median by Type")
+            st.subheader("Overall Mean / Median")
+            st.dataframe(overall_mean_median(df_f, cost_cols), use_container_width=True, hide_index=True)
+
+            st.subheader("Mean / Median by Question Type")
             st.dataframe(mean_median_table(df_f, cost_cols), use_container_width=True, hide_index=True)
+
+            st.subheader("Distributions (histograms)")
+            hist_candidates = [
+                c
+                for c in [
+                    "input_token_count",
+                    "output_token_count",
+                    "generation_input_tokens",
+                    "generation_output_tokens",
+                    "generation_llm_calls",
+                    "generation_latency_s",
+                    "elapsed_time",
+                ]
+                + tool_like
+                if c in df_f.columns
+            ]
+            if hist_candidates:
+                n_cols = min(3, len(hist_candidates))
+                cols = st.columns(n_cols)
+                for i, m in enumerate(hist_candidates):
+                    with cols[i % n_cols]:
+                        st.plotly_chart(
+                            create_histogram(df_f, m, f"{m.replace('_', ' ').title()}"),
+                            use_container_width=True,
+                            key=f"cost_hist_{m}",
+                        )
 
             c1, c2 = st.columns(2)
             with c1:
