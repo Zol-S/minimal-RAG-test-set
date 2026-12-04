@@ -16,6 +16,7 @@ Usage:
 """
 
 import argparse
+from statistics import NormalDist
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -159,6 +160,13 @@ def load_data(path: str) -> pd.DataFrame:
             "generation_input_tokens",
             "generation_output_tokens",
             "generation_latency_s",
+            "agent_latency_ms",
+            "llm_calls",
+            "input_tokens",
+            "output_tokens",
+            "latency_s",
+            "n_contexts",
+            "chunk_length",
         )
     ]
     for c in metric_like:
@@ -169,6 +177,23 @@ def load_data(path: str) -> pd.DataFrame:
     if "type" in df.columns:
         order = df["type"].value_counts().index.tolist()
         df["type"] = pd.Categorical(df["type"], categories=order, ordered=True)
+
+    # Derive chunk_length from generation_chunks when missing (notebook convention)
+    if "chunk_length" not in df.columns and "generation_chunks" in df.columns:
+        import ast
+
+        def _chunk_len(val):
+            if isinstance(val, (list, tuple)):
+                return len(val)
+            if isinstance(val, str):
+                try:
+                    parsed = ast.literal_eval(val)
+                    return len(parsed) if isinstance(parsed, (list, tuple)) else 0
+                except (ValueError, SyntaxError):
+                    return 0
+            return 0
+
+        df["chunk_length"] = df["generation_chunks"].apply(_chunk_len)
 
     return df
 
@@ -358,6 +383,107 @@ def create_radar(df: pd.DataFrame, metrics: list[str], title: str):
 
 
 # ---------------------------------------------------------------------------
+# Margin of error (actual sample std, notebook-compatible)
+# ---------------------------------------------------------------------------
+CONFIDENCE_Z = {
+    0.80: 1.28155,
+    0.90: 1.64485,
+    0.95: 1.95996,
+    0.98: 2.32635,
+    0.99: 2.57583,
+}
+
+
+def margin_of_error(n: int | float, confidence: float = 0.95, std: float = 0.5) -> float:
+    """MoE for a [0,1]-valued score / proportion using sample std (or conservative 0.5)."""
+    if not (0 < confidence < 1):
+        raise ValueError("confidence must be between 0 and 1 (exclusive)")
+    if n <= 0:
+        raise ValueError("n must be positive")
+    if std < 0:
+        raise ValueError("std must be non-negative")
+    z = CONFIDENCE_Z.get(confidence)
+    if z is None:
+        z = NormalDist().inv_cdf(0.5 + confidence / 2.0)
+    return float(z * std / (n ** 0.5))
+
+
+# Notebook evaluation metric catalog (display name -> column)
+EVALUATION_METRICS_CATALOG = [
+    {"name": "BLEU", "variable": "metric_bleu"},
+    {"name": "CHRF", "variable": "metric_chrf"},
+    {"name": "ROUGE", "variable": "metric_rouge_l"},
+    {"name": "Context precision", "variable": "context_precision"},
+    {"name": "Context recall", "variable": "context_recall"},
+    {"name": "Context entities recall", "variable": "context_entities_recall"},
+    {"name": "Response relevancy", "variable": "response_relevancy"},
+    {"name": "Faithfulness", "variable": "faithfulness"},
+    {"name": "Answer accuracy", "variable": "answer_accuracy"},
+    {"name": "Context relevance", "variable": "context_relevance"},
+    {"name": "Response groundedness", "variable": "response_groundedness"},
+    {"name": "Factual correctness", "variable": "factual_correctness"},
+    {"name": "Noise sensitivity", "variable": "noise_sensitivity"},
+    {"name": "Non-LLM string similarity", "variable": "nonllm_string_similarity"},
+    {"name": "MRR", "variable": "corpus_mrr"},
+    {"name": "MAP", "variable": "corpus_map"},
+    {"name": "nDCG@1", "variable": "corpus_ndcg@1"},
+    {"name": "nDCG@3", "variable": "corpus_ndcg@3"},
+    {"name": "nDCG@5", "variable": "corpus_ndcg@5"},
+    {"name": "nDCG@10", "variable": "corpus_ndcg@10"},
+    {"name": "MAP@1", "variable": "corpus_map@1"},
+    {"name": "MAP@3", "variable": "corpus_map@3"},
+    {"name": "MAP@5", "variable": "corpus_map@5"},
+    {"name": "MAP@10", "variable": "corpus_map@10"},
+]
+
+
+def _resolve_col(df: pd.DataFrame, *candidates: str) -> str | None:
+    """Return the first candidate column that exists and has data."""
+    for c in candidates:
+        if c in df.columns and df[c].notna().any():
+            return c
+    return None
+
+
+
+def metric_latency_ms(df: pd.DataFrame) -> pd.Series | None:
+    """Per-row total metric/evaluation latency in ms.
+
+    Sums the per-metric ``<metric>_latency_ms`` columns written by
+    ``core.evaluator`` (agent latency is excluded). Rows with no metric
+    latency recorded are NaN.
+    """
+    cols = [
+        c for c in df.columns
+        if c.endswith("_latency_ms") and c != "agent_latency_ms"
+    ]
+    if not cols:
+        return None
+    vals = df[cols].apply(pd.to_numeric, errors="coerce")
+    if not vals.notna().any().any():
+        return None
+    return vals.sum(axis=1, min_count=1)
+
+
+def agent_metric_columns(df: pd.DataFrame) -> dict[str, str]:
+    """Map display label -> actual column name, supporting notebook + visualizer schemas."""
+    mapping = {}
+    lat = _resolve_col(df, "agent_latency_ms", "generation_latency_s")
+    if lat:
+        mapping["Agent latency"] = lat
+    calls = _resolve_col(df, "llm_calls", "generation_llm_calls")
+    if calls:
+        mapping["LLM calls"] = calls
+    inp = _resolve_col(df, "input_tokens", "generation_input_tokens", "input_token_count")
+    if inp:
+        mapping["Input tokens"] = inp
+    out = _resolve_col(df, "output_tokens", "generation_output_tokens", "output_token_count")
+    if out:
+        mapping["Output tokens"] = out
+    return mapping
+
+
+# ---------------------------------------------------------------------------
 # Main app
 # ---------------------------------------------------------------------------
 def main(csv_path: str | None = None):
@@ -512,13 +638,16 @@ def main(csv_path: str | None = None):
             st.info("No cost / token columns available.")
 
     # ---- Tabs ----
-    tab_overview, tab_ret, tab_gen, tab_e2e, tab_gen_cost, tab_explorer = st.tabs(
+    tab_overview, tab_ret, tab_gen, tab_e2e, tab_gen_cost, tab_agent, tab_eval, tab_moe, tab_explorer = st.tabs(
         [
             "📈 Overview by Type",
             "🔍 Retrieval Failure Modes",
             "🧠 Generation Failure Modes",
             "🔗 End-to-End",
             "⚙️ Generation Cost & Latency",
+            "🤖 Agent metrics",
+            "📏 Evaluation metrics",
+            "± Margin of Error",
             "📋 Data Explorer",
         ]
     )
@@ -899,6 +1028,185 @@ def main(csv_path: str | None = None):
                 st.plotly_chart(fig_sc, use_container_width=True, key="cost_scatter")
         else:
             st.info("No cost / latency columns found.")
+
+    with tab_agent:
+        st.header("Agent related metrics")
+        agent_cols = agent_metric_columns(df_f)
+        if not agent_cols:
+            st.info("No agent latency / LLM-call / token columns found in this CSV.")
+        else:
+            st.subheader("Overall mean / median")
+            overall_rows = []
+            for label, col in agent_cols.items():
+                s = df_f[col].dropna()
+                if s.empty:
+                    continue
+                overall_rows.append(
+                    {
+                        "metric": label,
+                        "column": col,
+                        "mean": float(s.mean()),
+                        "median": float(s.median()),
+                        "n": int(s.count()),
+                    }
+                )
+            if overall_rows:
+                odf = pd.DataFrame(overall_rows)
+                st.dataframe(
+                    odf.style.format({"mean": "{:.2f}", "median": "{:.2f}"}),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+            st.subheader("Mean / median by question type")
+            present = list(agent_cols.values())
+            by_type = mean_median_table(df_f, present)
+            if not by_type.empty:
+                st.dataframe(by_type, use_container_width=True, hide_index=True)
+            for label, col in agent_cols.items():
+                c1, c2 = st.columns(2)
+                with c1:
+                    st.plotly_chart(
+                        create_histogram(df_f, col, f"Distribution of {label}"),
+                        use_container_width=True,
+                        key=f"agent_hist_{col}",
+                    )
+                with c2:
+                    st.plotly_chart(
+                        create_bar_by_type(df_f, col, f"Mean {label} by type"),
+                        use_container_width=True,
+                        key=f"agent_bar_{col}",
+                    )
+
+    with tab_eval:
+        st.header("Evaluation metrics")
+        metric_lat = metric_latency_ms(df_f)
+        if metric_lat is not None:
+            st.subheader("Metric / evaluation latency (per-row total, ms)")
+            s_lat = metric_lat.dropna()
+            if not s_lat.empty:
+                st.write(
+                    f"Mean: **{s_lat.mean():,.1f} ms**  ·  Median: **{s_lat.median():,.1f} ms**"
+                )
+                lat_df = df_f.assign(metric_latency_ms=metric_lat)
+                st.dataframe(
+                    mean_median_table(lat_df, ["metric_latency_ms"]),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+                st.plotly_chart(
+                    create_bar_by_type(
+                        lat_df, "metric_latency_ms", "Mean metric latency (ms) by type"
+                    ),
+                    use_container_width=True,
+                    key="eval_lat_bar",
+                )
+        else:
+            st.info("No per-metric latency columns (*_latency_ms) found.")
+        chunk_col = _resolve_col(df_f, "chunk_length", "n_contexts")
+        if chunk_col:
+            st.subheader("Retrieved chunks")
+            s = df_f[chunk_col].dropna()
+            if not s.empty:
+                st.write(
+                    f"Mean: **{s.mean():,.2f}**  ·  Median: **{s.median():,.2f}**"
+                )
+                st.dataframe(
+                    mean_median_table(df_f, [chunk_col]),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+                st.plotly_chart(
+                    create_bar_by_type(df_f, chunk_col, f"Mean {chunk_col} by type"),
+                    use_container_width=True,
+                    key="eval_chunk_bar",
+                )
+        st.subheader("Score metrics (overall mean / median)")
+        score_vars = [m["variable"] for m in EVALUATION_METRICS_CATALOG if m["variable"] in df_f.columns]
+        overall = overall_mean_median(df_f, score_vars)
+        if not overall.empty:
+            name_map = {m["variable"]: m["name"] for m in EVALUATION_METRICS_CATALOG}
+            overall["metric"] = overall["metric"].map(lambda x: name_map.get(x, x))
+            st.dataframe(overall, use_container_width=True, hide_index=True)
+        else:
+            st.info("No evaluation score columns found.")
+        st.subheader("Score metrics by question type")
+        if score_vars:
+            st.dataframe(
+                mean_median_table(df_f, score_vars),
+                use_container_width=True,
+                hide_index=True,
+            )
+
+    with tab_moe:
+        st.header("Margin of Error")
+        conf = st.select_slider(
+            "Confidence level",
+            options=[0.80, 0.90, 0.95, 0.98, 0.99],
+            value=0.99,
+            format_func=lambda x: f"{x * 100:.0f}%",
+            key="moe_conf_posthoc",
+            help="Uses the sample standard deviation of each metric (notebook formula). "
+                 "Falls back to conservative σ=0.5 when a metric has zero variance.",
+        )
+        st.caption(
+            "MoE = z · σ / √n  where σ is the observed sample std of the metric "
+            "(pandas skips NaNs). n is the number of non-null rows."
+        )
+        rows = []
+        for m in EVALUATION_METRICS_CATALOG:
+            col = m["variable"]
+            if col not in df_f.columns:
+                continue
+            series = df_f[col]
+            n_valid = int(series.notna().sum())
+            if n_valid == 0:
+                rows.append(
+                    {
+                        "metric": m["name"],
+                        "column": col,
+                        "std": None,
+                        "n": 0,
+                        "MoE": None,
+                    }
+                )
+                continue
+            metric_std = float(series.std())
+            if np.isnan(metric_std) or metric_std == 0:
+                metric_std = 0.5
+            moe = margin_of_error(n=n_valid, confidence=conf, std=metric_std)
+            rows.append(
+                {
+                    "metric": m["name"],
+                    "column": col,
+                    "std": round(metric_std, 4),
+                    "n": n_valid,
+                    "MoE": round(moe, 4),
+                }
+            )
+        if rows:
+            moe_df = pd.DataFrame(rows)
+            st.dataframe(
+                moe_df.style.format(
+                    {"std": "{:.4f}", "MoE": "±{:.4f}"},
+                    na_rep="—",
+                ),
+                use_container_width=True,
+                hide_index=True,
+            )
+            plot_df = moe_df.dropna(subset=["MoE"])
+            if not plot_df.empty:
+                fig = px.bar(
+                    plot_df,
+                    x="metric",
+                    y="MoE",
+                    title=f"Margin of error at {conf * 100:.0f}% confidence",
+                    color="MoE",
+                    color_continuous_scale="Blues",
+                )
+                fig.update_layout(xaxis_tickangle=-35, height=400, showlegend=False)
+                st.plotly_chart(fig, use_container_width=True, key="moe_bar")
+        else:
+            st.info("No evaluation metrics available for MoE calculation.")
 
     # ------------------------------------------------------------------
     # Data explorer

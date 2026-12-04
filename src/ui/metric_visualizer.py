@@ -10,6 +10,8 @@ Streamlit on-the-fly RAG Evaluation Dashboard
 - Latency line charts (agent / retrieval / generation / end-to-end) with optional log y-axis
 - Mean scores by question type (score vs n, coloured by type)
 - Configurable confidence-level margin of error (worst-case σ = 0.5)
+- After a run (or when a complete output is loaded): Agent metrics, Evaluation
+  metrics and Margin of Error tabs (observed-σ MoE, default 99% confidence)
 
 Usage (from project root):
   streamlit run src/ui/metric_visualizer.py
@@ -21,6 +23,7 @@ from __future__ import annotations
 import argparse
 import sys
 import time
+from statistics import NormalDist
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -608,6 +611,293 @@ def run_live_evaluation(
 # ---------------------------------------------------------------------------
 # Output path helper (mirrors CLI resolve_output_path)
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Notebook-aligned tabs (Agent / Evaluation / Margin of Error)
+# ---------------------------------------------------------------------------
+EVALUATION_METRICS_CATALOG: List[Tuple[str, str]] = [
+    ("BLEU", "metric_bleu"),
+    ("CHRF", "metric_chrf"),
+    ("ROUGE", "metric_rouge_l"),
+    ("Context precision", "context_precision"),
+    ("Context recall", "context_recall"),
+    ("Context entities recall", "context_entities_recall"),
+    ("Response relevancy", "response_relevancy"),
+    ("Faithfulness", "faithfulness"),
+    ("Answer accuracy", "answer_accuracy"),
+    ("Context relevance", "context_relevance"),
+    ("Response groundedness", "response_groundedness"),
+    ("Factual correctness", "factual_correctness"),
+    ("Noise sensitivity", "noise_sensitivity"),
+    ("Non-LLM string similarity", "nonllm_string_similarity"),
+    ("MRR", "corpus_mrr"),
+    ("MAP", "corpus_map"),
+    ("nDCG@1", "corpus_ndcg@1"),
+    ("nDCG@3", "corpus_ndcg@3"),
+    ("nDCG@5", "corpus_ndcg@5"),
+    ("nDCG@10", "corpus_ndcg@10"),
+    ("MAP@1", "corpus_map@1"),
+    ("MAP@3", "corpus_map@3"),
+    ("MAP@5", "corpus_map@5"),
+    ("MAP@10", "corpus_map@10"),
+]
+
+
+def _numeric(df: pd.DataFrame, col: str) -> pd.Series:
+    return pd.to_numeric(df[col], errors="coerce")
+
+
+def _resolve_col(df: pd.DataFrame, *candidates: str) -> Optional[str]:
+    """First candidate column that exists and has at least one numeric value."""
+    for c in candidates:
+        if c in df.columns and _numeric(df, c).notna().any():
+            return c
+    return None
+
+
+def _prepare_results(df: pd.DataFrame) -> pd.DataFrame:
+    """Copy of a result frame with chunk_length derived when missing."""
+    out = df.copy()
+    if "chunk_length" not in out.columns and "generation_chunks" in out.columns:
+        import ast
+
+        def _chunk_len(val: Any) -> float:
+            if isinstance(val, (list, tuple)):
+                return float(len(val))
+            if isinstance(val, str):
+                try:
+                    parsed = ast.literal_eval(val)
+                except (ValueError, SyntaxError):
+                    return float("nan")
+                return float(len(parsed)) if isinstance(parsed, (list, tuple)) else float("nan")
+            return float("nan")
+
+        out["chunk_length"] = out["generation_chunks"].apply(_chunk_len)
+    return out
+
+
+def agent_metric_columns(df: pd.DataFrame) -> Dict[str, str]:
+    """Display label -> column, accepting notebook and visualizer column names."""
+    mapping: Dict[str, str] = {}
+    for label, cands in (
+        ("Agent latency", ("agent_latency_ms", "generation_latency_s")),
+        ("LLM calls", ("llm_calls", "generation_llm_calls")),
+        (
+            "Input tokens",
+            ("input_tokens", "generation_input_tokens", "input_token_count"),
+        ),
+        (
+            "Output tokens",
+            ("output_tokens", "generation_output_tokens", "output_token_count"),
+        ),
+    ):
+        col = _resolve_col(df, *cands)
+        if col:
+            mapping[label] = col
+    return mapping
+
+
+def metric_latency_ms(df: pd.DataFrame) -> Optional[pd.Series]:
+    """Per-row total of the ``<metric>_latency_ms`` columns (agent latency excluded)."""
+    cols = [
+        c for c in df.columns if c.endswith("_latency_ms") and c != "agent_latency_ms"
+    ]
+    if not cols:
+        return None
+    vals = df[cols].apply(pd.to_numeric, errors="coerce")
+    if not vals.notna().any().any():
+        return None
+    return vals.sum(axis=1, min_count=1)
+
+
+def _stats_table(df: pd.DataFrame, cols: Sequence[str]) -> pd.DataFrame:
+    """Overall mean / median / n for each column."""
+    rows = []
+    for c in cols:
+        s = _numeric(df, c).dropna()
+        if s.empty:
+            continue
+        rows.append(
+            {
+                "metric": c,
+                "mean": float(s.mean()),
+                "median": float(s.median()),
+                "n": int(s.count()),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def _by_type_table(df: pd.DataFrame, cols: Sequence[str]) -> pd.DataFrame:
+    """Mean / median per question type (empty when there is no 'type' column)."""
+    present = [c for c in cols if c in df.columns]
+    if "type" not in df.columns or not present:
+        return pd.DataFrame()
+    num = df[present].apply(pd.to_numeric, errors="coerce")
+    num["type"] = df["type"].astype(str)
+    agg = num.groupby("type")[present].agg(["mean", "median"]).round(3)
+    agg.columns = [f"{c}_{stat}" for c, stat in agg.columns]
+    return agg.reset_index()
+
+
+def _bar_by_type(df: pd.DataFrame, col: str, title: str, key: str) -> None:
+    if "type" not in df.columns:
+        return
+    tmp = pd.DataFrame({"type": df["type"].astype(str), col: _numeric(df, col)})
+    means = tmp.groupby("type", as_index=False)[col].mean().dropna()
+    if means.empty:
+        return
+    fig = px.bar(means, x="type", y=col, title=title, color="type")
+    fig.update_layout(showlegend=False, height=320)
+    st.plotly_chart(fig, use_container_width=True, key=key)
+
+
+def _histogram(df: pd.DataFrame, col: str, title: str, key: str) -> None:
+    s = _numeric(df, col).dropna()
+    if s.empty:
+        return
+    fig = px.histogram(s.to_frame(col), x=col, nbins=20, title=title)
+    fig.update_layout(height=320)
+    st.plotly_chart(fig, use_container_width=True, key=key)
+
+
+def margin_of_error_observed(
+    n: int, confidence: float, std: float, fallback_std: float = PESSIMISTIC_STDEV
+) -> float:
+    """MoE = z * sigma / sqrt(n); sigma falls back to 0.5 when variance is zero/NaN."""
+    if n <= 0:
+        return float("nan")
+    sigma = fallback_std if (std is None or np.isnan(std) or std == 0) else float(std)
+    z = CONFIDENCE_Z.get(confidence)
+    if z is None:
+        z = NormalDist().inv_cdf(0.5 + confidence / 2.0)
+    return float(z * sigma / np.sqrt(n))
+
+
+def render_notebook_tabs(df: pd.DataFrame, key_prefix: str = "final") -> None:
+    """Agent metrics / Evaluation metrics / Margin of Error tabs for a finished run."""
+    if df is None or df.empty:
+        return
+    data = _prepare_results(df)
+    st.subheader("Run analysis")
+    tab_agent, tab_eval, tab_moe = st.tabs(
+        ["🤖 Agent metrics", "📏 Evaluation metrics", "± Margin of Error"]
+    )
+
+    with tab_agent:
+        agent_cols = agent_metric_columns(data)
+        if not agent_cols:
+            st.info("No agent latency / LLM-call / token columns found.")
+        else:
+            st.markdown("**Overall mean / median**")
+            overall = _stats_table(data, list(agent_cols.values()))
+            if not overall.empty:
+                label_of = {v: k for k, v in agent_cols.items()}
+                overall.insert(0, "label", overall["metric"].map(label_of))
+                st.dataframe(overall, use_container_width=True, hide_index=True)
+            by_type = _by_type_table(data, list(agent_cols.values()))
+            if not by_type.empty:
+                st.markdown("**Mean / median by question type**")
+                st.dataframe(by_type, use_container_width=True, hide_index=True)
+            for label, col in agent_cols.items():
+                c1, c2 = st.columns(2)
+                with c1:
+                    _histogram(
+                        data, col, f"Distribution of {label}",
+                        key=f"{key_prefix}_agent_hist_{col}",
+                    )
+                with c2:
+                    _bar_by_type(
+                        data, col, f"Mean {label} by type",
+                        key=f"{key_prefix}_agent_bar_{col}",
+                    )
+
+    with tab_eval:
+        lat = metric_latency_ms(data)
+        if lat is not None and lat.notna().any():
+            st.markdown("**Metric / evaluation latency (per-row total, ms)**")
+            lat_df = data.assign(metric_latency_ms=lat)
+            st.dataframe(
+                _stats_table(lat_df, ["metric_latency_ms"]),
+                use_container_width=True,
+                hide_index=True,
+            )
+            by_type = _by_type_table(lat_df, ["metric_latency_ms"])
+            if not by_type.empty:
+                st.dataframe(by_type, use_container_width=True, hide_index=True)
+                _bar_by_type(
+                    lat_df, "metric_latency_ms", "Mean metric latency (ms) by type",
+                    key=f"{key_prefix}_eval_lat_bar",
+                )
+        chunk_col = _resolve_col(data, "chunk_length", "n_contexts")
+        if chunk_col:
+            st.markdown("**Retrieved chunks**")
+            st.dataframe(
+                _stats_table(data, [chunk_col]), use_container_width=True, hide_index=True
+            )
+            by_type = _by_type_table(data, [chunk_col])
+            if not by_type.empty:
+                st.dataframe(by_type, use_container_width=True, hide_index=True)
+                _bar_by_type(
+                    data, chunk_col, f"Mean {chunk_col} by type",
+                    key=f"{key_prefix}_eval_chunk_bar",
+                )
+        st.markdown("**Score metrics**")
+        score_cols = [c for _, c in EVALUATION_METRICS_CATALOG if c in data.columns]
+        overall = _stats_table(data, score_cols)
+        if overall.empty:
+            st.info("No evaluation score columns found.")
+        else:
+            name_of = {c: n for n, c in EVALUATION_METRICS_CATALOG}
+            overall["metric"] = overall["metric"].map(lambda c: name_of.get(c, c))
+            st.dataframe(overall, use_container_width=True, hide_index=True)
+            by_type = _by_type_table(data, score_cols)
+            if not by_type.empty:
+                st.markdown("**Score metrics by question type**")
+                st.dataframe(by_type, use_container_width=True, hide_index=True)
+
+    with tab_moe:
+        conf = st.select_slider(
+            "Confidence level",
+            options=[0.80, 0.90, 0.95, 0.98, 0.99],
+            value=0.99,
+            format_func=lambda x: f"{x * 100:.0f}%",
+            key=f"{key_prefix}_moe_conf_tab",
+            help="MoE = z · σ / √n using each metric's observed sample std "
+            "(NaNs skipped). Falls back to σ = 0.5 when a metric has zero variance.",
+        )
+        rows = []
+        for name, col in EVALUATION_METRICS_CATALOG:
+            if col not in data.columns:
+                continue
+            series = _numeric(data, col)
+            n_valid = int(series.notna().sum())
+            if n_valid == 0:
+                continue
+            std = float(series.std()) if n_valid > 1 else float("nan")
+            sigma = PESSIMISTIC_STDEV if (np.isnan(std) or std == 0) else std
+            rows.append(
+                {
+                    "metric": name,
+                    "column": col,
+                    "std": round(sigma, 4),
+                    "n": n_valid,
+                    "MoE": round(margin_of_error_observed(n_valid, conf, std), 4),
+                }
+            )
+        if not rows:
+            st.info("No evaluation metrics available for MoE calculation.")
+        else:
+            moe_df = pd.DataFrame(rows)
+            st.dataframe(moe_df, use_container_width=True, hide_index=True)
+            fig = px.bar(
+                moe_df, x="metric", y="MoE",
+                title=f"Margin of error at {conf * 100:.0f}% confidence",
+                color="MoE", color_continuous_scale="Blues",
+            )
+            fig.update_layout(xaxis_tickangle=-35, height=400, showlegend=False)
+            st.plotly_chart(fig, use_container_width=True, key=f"{key_prefix}_moe_bar")
+
+
 def resolve_output_path(input_path: Path, out_dir: str) -> Path:
     """Resolve where the result CSV should be written."""
     if out_dir and out_dir.strip():
@@ -751,6 +1041,7 @@ def main(default_questions: Optional[str] = None) -> None:
                 st.success("Output already contains all questions — nothing left to evaluate.")
                 st.session_state["live_results"] = existing_df
                 st.dataframe(existing_df.tail(20), use_container_width=True)
+                render_notebook_tabs(existing_df, key_prefix="loaded")
                 return
         except Exception as exc:
             st.warning(f"Could not read existing output for continue: {exc}")
@@ -774,6 +1065,11 @@ def main(default_questions: Optional[str] = None) -> None:
         # Show a preview of what would be processed
         st.subheader("Preview of rows that would be processed")
         st.dataframe(questions_df.head(15), use_container_width=True)
+        stored = st.session_state.get("live_results")
+        if isinstance(stored, pd.DataFrame) and not stored.empty:
+            # Keep the analysis tabs visible when a widget (e.g. the MoE
+            # confidence slider) triggers a rerun after a run has finished.
+            render_notebook_tabs(stored, key_prefix="final")
         return
 
     # ---- Load configs & override metrics from checkboxes ----
@@ -830,6 +1126,7 @@ def main(default_questions: Optional[str] = None) -> None:
 
     st.subheader("Result preview")
     st.dataframe(result_df.tail(20), use_container_width=True)
+    render_notebook_tabs(result_df, key_prefix="final")
 
 
 if __name__ == "__main__":
