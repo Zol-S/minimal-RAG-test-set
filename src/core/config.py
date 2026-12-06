@@ -122,7 +122,8 @@ class AgentConfig:
         # Drop commented-style nulls / non-string values
         headers = {str(k): str(v) for k, v in headers.items() if v is not None}
         return cls(
-            mode=str(data.get("mode", "http")).lower(),
+            # mode and contexts_key_fallback are no longer read from yaml;
+            # dataclass defaults ("http" / "contexts") are used instead.
             url=data.get("url", cls.url),
             method=str(data.get("method", "POST")).upper(),
             question_field=data.get("question_field", "question"),
@@ -131,7 +132,6 @@ class AgentConfig:
             timeout_s=float(data.get("timeout_s", 120.0)),
             answer_key=data.get("answer_key", "answer"),
             contexts_key=data.get("contexts_key", "chunks"),
-            contexts_key_fallback=data.get("contexts_key_fallback", "contexts"),
             plain_text_fallback=bool(data.get("plain_text_fallback", True)),
             entrypoint=data.get("entrypoint", cls.entrypoint),
             extra_args=list(data.get("extra_args") or []),
