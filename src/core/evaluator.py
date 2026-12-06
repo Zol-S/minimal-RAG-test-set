@@ -177,7 +177,7 @@ class OnTheFlyEvaluator:
             agent_chunks = list(getattr(resp, "chunks", None) or [])
 
         merged_extra = dict(extra or {})
-        # Promote common agent telemetry into the row
+        # Promote common agent telemetry + behavioural metrics into the row
         for key in (
             "agent",
             "llm_calls",
@@ -185,12 +185,33 @@ class OnTheFlyEvaluator:
             "output_tokens",
             "latency_s",
             "model",
+            # behavioural metrics from process_steps / _flatten_steps_metrics
+            "total_elapsed_s",
+            "llm_time_s",
+            "retrieval_time_s",
+            "retrieval_calls",
+            "chunks_retrieved",
+            "avg_chunks_per_retrieval",
+            "plan_length",
+            "answer_source",
+            "recovery_retry_count",
+            "query_diversity",
+            "final_answer",
+            "n_queries",
+            "n_unique_queries",
+            "avg_query_tokens",
+            "min_query_tokens",
+            "max_query_tokens",
+            "exact_repeat_count",
+            "question_entity_coverage",
+            "search_queries",
+            "tool_selection_pattern",
         ):
             if key in agent_extra and key not in merged_extra:
                 merged_extra[key] = agent_extra[key]
         if agent_chunks:
             merged_extra["generation_chunks"] = agent_chunks
-        # Keep any other extras under agent_* prefix if not already taken
+        # Keep any other extras if not already taken
         for k, v in agent_extra.items():
             if k not in merged_extra:
                 merged_extra[k] = v
