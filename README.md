@@ -13,7 +13,7 @@ The relevant paper is available here *(link to be added)*.
 From the project root:
 
 ```bash
-uv add -r requirements.txt
+uv sync
 ```
 
 Main dependencies include `pymupdf`, `langchain-text-splitters`, `pandas`, `litellm`, `faiss-cpu` (or `faiss-gpu`), `pydantic`, `tqdm`, and `pyyaml`.
@@ -50,7 +50,7 @@ uv add streamlit plotly
 ```text
 project/
 ├── configs/
-│   ├── agent.yaml          # How to call the RAG agent (HTTP or CLI)
+│   ├── agent.yaml          # How to call the RAG agent (HTTP)
 │   ├── evaluation.yaml     # LLM / ranking / lexical switches (no per-metric flags)
 │   ├── llm.yaml            # API keys + model entries (gitignored secrets)
 │   └── llm.example.yaml
@@ -115,7 +115,6 @@ Edit `configs/agent.yaml`:
 
 ```yaml
 agent:
-  mode: http
   url: "http://localhost:8000/"    # your agent endpoint
   method: POST
   question_field: question
@@ -179,7 +178,7 @@ uv run python src/evaluate_rag_metrics.py \
   --no-agent
 ```
 
-Default output: `<input>_evaluated.csv` (and a timestamped copy when `Helper.Log` is available) plus `<input>_evaluated.summary.json`.
+Default output: `<input>_evaluated.csv` plus `<input>_evaluated.summary.json` (written when the run completes). The CSV is rewritten atomically at the end of a run; Ctrl+C stops cleanly, saves the rows finished so far and exits with code 130, and `--continue` picks up from there. `--output` must not point at the input file..
 
 Every metric also records companion columns where applicable:
 
@@ -243,15 +242,13 @@ uv run streamlit run src/metric_visualizer.py -- --csv path/to/scored.csv
 
 | Key | Description |
 |-----|-------------|
-| `mode` | `http` (default) or `cli` |
-| `url` | Agent endpoint for HTTP mode |
+| `url` | Agent endpoint (`http://` or `https://`) |
 | `method` | Usually `POST` |
 | `question_field` | JSON field name for the question (default `question`) |
 | `request_body` | Extra static fields merged into every request |
 | `headers` | Optional HTTP headers |
 | `timeout_s` | Per-call timeout |
 | `answer_key` / `contexts_key` | Response keys (`chunks` by default) |
-| `entrypoint` / `cwd` / … | Only used when `mode: cli` |
 
 ### `configs/evaluation.yaml`
 
@@ -295,7 +292,7 @@ claude_5_5:
 
 ### 📄 `src/export_pdf_to_csv.py`
 
-Extracts chapters from a PDF, splits text with LangChain’s `RecursiveCharacterTextSplitter`, writes CSV columns `source`, `chunks`, `chapter`.
+Extracts chapters from a PDF, splits text with LangChain’s `RecursiveCharacterTextSplitter`, writes CSV columns `source`, `chunks`, `chapter`. A timestamp is added to the output filename (e.g. `book_chunks_202611260954.csv`).
 
 | Argument | Required | Default | Description |
 |----------|----------|---------|-------------|
@@ -341,7 +338,7 @@ Stratified sampling for **eight** failure-mode types and optional LLM Q/A genera
 | `single-hop` | Answerable from a single chunk |
 | `multi-hop` | Needs two passages |
 | `negative_unsupported_questions` | Answer not in context (rejection expected) |
-| `linguistic_complexity` | Hard-to-read / low Flesch passages |
+| `linguistic_complexity` | Random chunks (the Flesch-based ranking the prompt describes is not implemented yet) |
 | `document_maximization` | Needs evidence from many chunks (≈ 5) |
 | `cross_section_synthesis` | Joins facts across chapters |
 | `ambiguous` | Underspecified / vague |
@@ -369,7 +366,7 @@ Calls the agent (unless `--no-agent`), then scores metrics.
 | `--agent-config` | | `configs/agent.yaml` | Agent invocation config |
 | `--eval-config` | | `configs/evaluation.yaml` | Evaluation / LLM settings |
 | `--limit` | | `None` | Max rows to process (first N, or N *new* rows with `--continue`) |
-| `--continue` | | `False` | Resume from the next missing row when the output CSV already exists |
+| `--continue` | | `False` | Resume from the next missing row when the output CSV already exists (its questions must match the start of the input, otherwise the run stops) |
 | `--no-agent` | | `False` | Do not call the agent; use existing answer columns |
 | `--question-col` | | `question` | Question column name |
 | `--answer-col` | | `answer` | Gold answer column name |
@@ -452,7 +449,7 @@ When using `--no-agent`, also provide `generation_answer` and preferably `genera
 
 ### Evaluation output
 
-All input columns are preserved. New columns include agent telemetry (`agent_success`, `agent_latency_ms`, `llm_calls`, …), selected metric scores, and per-metric latency / token / confidence / margin-of-error companions.
+Only the `question`, `answer` (gold), `type` / `source` / `chapter` (when present) input columns are carried over. Added columns include agent telemetry (`agent_success`, `agent_latency_ms`, `llm_calls`, …), selected metric scores, and per-metric latency / token / confidence / margin-of-error companions.
 
 ---
 

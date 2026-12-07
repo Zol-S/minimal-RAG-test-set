@@ -19,12 +19,10 @@ Usage (from project root):
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from pathlib import Path
 from typing import Optional, Sequence
 
-import numpy as np
 import pandas as pd
 from tqdm import tqdm
 
@@ -39,6 +37,20 @@ if str(SRC_ROOT) not in sys.path:
 from core.agent_runner import AgentRunner
 from core.config import AgentConfig, EvaluationConfig
 from core.evaluator import OnTheFlyEvaluator
+from core.results_io import (
+    read_resume_state,
+    resolve_output_path,
+    summarize,
+    write_csv_atomic,
+    write_summary,
+)
+
+
+def _positive_int(value: str) -> int:
+    n = int(value)
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be >= 1")
+    return n
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
@@ -69,7 +81,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     p.add_argument(
         "--limit",
-        type=int,
+        type=_positive_int,
         default=None,
         help=(
             "Maximum number of rows to process. Without --continue this is the "
@@ -119,34 +131,6 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
-def resolve_output_path(input_path: Path, output: Optional[Path]) -> Path:
-    """
-    Resolve the output CSV path.
-
-    - If output is None → <input_stem>_evaluated.csv next to the input.
-    - If output is an existing directory, or ends with a path separator /
-      (or has no suffix and does not exist as a file) → treat as directory
-      and write <dir>/<input.name>.
-    - Otherwise treat output as a concrete file path.
-    """
-    if output is None:
-        return input_path.with_name(input_path.stem + "_evaluated.csv")
-
-    output = Path(output)
-    # Explicit directory (exists as dir, or trailing separator, or no suffix)
-    is_dir = (
-        output.is_dir()
-        or str(output).endswith(("/", "\\"))
-        or (output.suffix == "" and not output.exists())
-    )
-    if is_dir:
-        output.mkdir(parents=True, exist_ok=True)
-        return output / input_path.name
-
-    output.parent.mkdir(parents=True, exist_ok=True)
-    return output
-
-
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
 
@@ -159,189 +143,130 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"[info] Loaded {len(df_full)} rows, columns: {list(df_full.columns)}")
 
     if args.question_col not in df_full.columns:
-        print(
-            f"[error] Missing required column '{args.question_col}'",
-            file=sys.stderr,
-        )
+        print(f"[error] Missing required column '{args.question_col}'", file=sys.stderr)
         return 1
 
-    if not args.agent_config.exists():
-        print(f"[error] Agent config not found: {args.agent_config}", file=sys.stderr)
-        return 1
-    if not args.eval_config.exists():
-        print(f"[error] Eval config not found: {args.eval_config}", file=sys.stderr)
-        return 1
+    for label, path in (("Agent", args.agent_config), ("Eval", args.eval_config)):
+        if not path.exists():
+            print(f"[error] {label} config not found: {path}", file=sys.stderr)
+            return 1
 
-    out_path = resolve_output_path(args.input, args.output)
+    try:
+        out_path = resolve_output_path(args.input, args.output)
+    except ValueError as exc:
+        print(f"[error] {exc}", file=sys.stderr)
+        return 1
     print(f"[info] Output path: {out_path}")
 
     # Continue / resume logic
-    start_idx = 0
     existing_df: Optional[pd.DataFrame] = None
-    if args.continue_eval and out_path.exists():
+    start_idx = 0
+    if args.continue_eval:
         try:
-            existing_df = pd.read_csv(out_path)
-            start_idx = len(existing_df)
-            if start_idx >= len(df_full):
-                print(
-                    f"[info] Output already complete ({start_idx} rows ≥ "
-                    f"{len(df_full)} input rows). Nothing to do."
-                )
-                return 0
+            existing_df, start_idx = read_resume_state(
+                out_path, df_full, args.question_col
+            )
+        except (ValueError, pd.errors.ParserError, OSError) as exc:
+            print(f"[error] Cannot resume: {exc}", file=sys.stderr)
+            return 1
+        if existing_df is None:
+            print("[info] --continue set but no existing output found; starting fresh.")
+        elif start_idx >= len(df_full):
+            print(
+                f"[info] Output already complete ({start_idx} rows). Nothing to do."
+            )
+            return 0
+        else:
             print(
                 f"[info] Continuing from row {start_idx} "
                 f"({len(df_full) - start_idx} remaining)"
             )
-        except Exception as exc:
-            print(
-                f"[warn] Could not read existing output for --continue: {exc}. "
-                "Starting from the beginning.",
-                file=sys.stderr,
-            )
-            existing_df = None
-            start_idx = 0
-    elif args.continue_eval:
-        print("[info] --continue set but no existing output found; starting fresh.")
 
-    # Select rows to process
-    df = df_full.iloc[start_idx:].copy()
+    df = df_full.iloc[start_idx:]
     if args.limit is not None:
-        df = df.head(args.limit).copy()
-        print(
-            f"[info] Limited to {len(df)} row(s) "
-            f"(from input index {start_idx})"
-        )
+        df = df.head(args.limit)
+        print(f"[info] Limited to {len(df)} row(s) (from input index {start_idx})")
 
     if len(df) == 0:
-        print("[info] No new rows to process.")
+        print("[info] No rows to process.")
         return 0
 
-    agent_cfg = AgentConfig.from_yaml(args.agent_config)
-    eval_cfg = EvaluationConfig.from_yaml(args.eval_config, base_dir=PROJECT_ROOT)
+    try:
+        agent_cfg = AgentConfig.from_yaml(args.agent_config)
+        eval_cfg = EvaluationConfig.from_yaml(args.eval_config, base_dir=PROJECT_ROOT)
+    except (OSError, ValueError, TypeError) as exc:
+        print(f"[error] Invalid configuration: {exc}", file=sys.stderr)
+        return 1
 
-    print(f"[info] Project root: {PROJECT_ROOT}")
     print(
         f"[info] Enabled metrics: "
         f"{', '.join(eval_cfg.enabled_metric_names()) or '(none)'}"
     )
     if eval_cfg.use_llm:
-        key_preview = (
-            (eval_cfg.llm_api_key[:8] + "…") if eval_cfg.llm_api_key else "(none)"
-        )
         print(
             f"[info] LLM judge: entry={eval_cfg.llm_entry!r} "
             f"provider={eval_cfg.llm_provider!r} model={eval_cfg.llm_model!r} "
-            f"api_key={key_preview} base_url={eval_cfg.llm_base_url!r} "
-            f"config={eval_cfg.llm_config_path!r}"
+            f"api_key={'set' if eval_cfg.llm_api_key else 'not set'} "
+            f"base_url={eval_cfg.llm_base_url!r}"
         )
         if not eval_cfg.llm_api_key:
             print(
-                "[warn] No API key resolved from llm config – LLM metrics will fail "
-                "unless OPENAI_API_KEY is set in the environment.",
+                "[warn] No API key resolved from llm config; LLM metrics need "
+                "OPENAI_API_KEY in the environment.",
                 flush=True,
             )
 
-    pbar = tqdm(total=len(df), desc="Evaluating", unit="q")
-
-    def on_progress(done: int, total: int, row_ev, elapsed: float) -> None:
-        pbar.n = done
-        short_q = row_ev.question[:40] + ("…" if len(row_ev.question) > 40 else "")
-        pbar.set_postfix(last=short_q, elapsed=f"{elapsed:.1f}s", refresh=True)
-        pbar.refresh()
-
-    agent = AgentRunner(agent_cfg)
-    evaluator = OnTheFlyEvaluator(
-        agent=agent,
-        eval_config=eval_cfg,
-        progress_callback=on_progress,
-    )
-
     call_agent = not args.no_agent
     if call_agent:
-        print("[info] Calling agent on-the-fly for every question …")
+        print("[info] Calling agent on-the-fly for every question ...")
     else:
         print("[info] Using pre-existing generation_answer columns (no agent call)")
 
-    new_df = evaluator.evaluate_dataframe(
-        df,
-        question_col=args.question_col,
-        answer_col=args.answer_col,
-        call_agent=call_agent,
-        limit=None,
-    )
-    pbar.close()
+    with tqdm(total=len(df), desc="Evaluating", unit="q") as pbar:
 
-    if existing_df is not None and len(existing_df) > 0:
-        result_df = pd.concat([existing_df, new_df], ignore_index=True)
-    else:
-        result_df = new_df
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-
-    result_df.to_csv(out_path, index=False, quoting=1)
-    print(f"[info] Wrote enriched CSV → {out_path}")
-
-    # Summary
-    skip_suffixes = (
-        "_latency_ms",
-        "_input_tokens",
-        "_output_tokens",
-        "_confidence",
-        "_margin_of_error",
-        "_error",
-    )
-    meta_cols = {
-        "question",
-        "answer",
-        "generation_answer",
-        "agent_latency_ms",
-        "agent_success",
-        "agent_error",
-        "n_contexts",
-        "type",
-        "source",
-        "chapter",
-    }
-    metric_cols = [
-        c
-        for c in result_df.columns
-        if not any(c.endswith(s) for s in skip_suffixes) and c not in meta_cols
-    ]
-
-    summary = {
-        "n_rows": len(result_df),
-        "agent_success_rate": (
-            float(result_df["agent_success"].mean())
-            if "agent_success" in result_df
-            else None
-        ),
-        "mean_agent_latency_ms": (
-            float(result_df["agent_latency_ms"].mean())
-            if "agent_latency_ms" in result_df
-            else None
-        ),
-        "metric_means": {},
-        "metric_confidence_means": {},
-        "metric_margin_means": {},
-    }
-    for col in metric_cols:
-        if col in result_df and pd.api.types.is_numeric_dtype(result_df[col]):
-            summary["metric_means"][col] = (
-                float(np.nanmean(result_df[col]))
-                if result_df[col].notna().any()
-                else None
+        def on_progress(done: int, total: int, row_ev, elapsed: float) -> None:
+            pbar.n = done
+            q = row_ev.question
+            pbar.set_postfix(
+                last=q[:40] + ("…" if len(q) > 40 else ""),
+                elapsed=f"{elapsed:.1f}s",
+                refresh=True,
             )
-            conf_col = f"{col}_confidence"
-            moe_col = f"{col}_margin_of_error"
-            if conf_col in result_df:
-                summary["metric_confidence_means"][col] = float(
-                    np.nanmean(result_df[conf_col])
-                )
-            if moe_col in result_df:
-                summary["metric_margin_means"][col] = float(
-                    np.nanmean(result_df[moe_col])
-                )
 
+        evaluator = OnTheFlyEvaluator(
+            agent=AgentRunner(agent_cfg),
+            eval_config=eval_cfg,
+            progress_callback=on_progress,
+        )
+        try:
+            new_df = evaluator.evaluate_dataframe(
+                df,
+                question_col=args.question_col,
+                answer_col=args.answer_col,
+                call_agent=call_agent,
+            )
+        except RuntimeError as exc:  # e.g. missing API key
+            print(f"[error] {exc}", file=sys.stderr)
+            return 1
+
+    result_df = (
+        pd.concat([existing_df, new_df], ignore_index=True)
+        if existing_df is not None
+        else new_df
+    )
+    write_csv_atomic(result_df, out_path)
+    print(f"[info] Wrote enriched CSV -> {out_path}")
+    if evaluator.interrupted:
+        print(
+            f"[warn] Interrupted: {len(new_df)} of {len(df)} new rows saved. "
+            "Re-run with --continue to resume.",
+            file=sys.stderr,
+        )
+        return 130
+
+    print(f"[info] Wrote summary -> {write_summary(result_df, out_path)}")
+
+    summary = summarize(result_df)
     print("\n[summary] Metric means (± margin of error):")
     for name, val in summary["metric_means"].items():
         if val is None:

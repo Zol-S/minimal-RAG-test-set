@@ -1,138 +1,102 @@
 #!/usr/bin/env python3
 """
-PDF to Chunked CSV/TSV Exporter
+PDF to Chunked CSV Exporter
 
 Accepts a PDF, detects chapters, extracts text per chapter, splits the text
 into chunks using langchain's RecursiveCharacterTextSplitter, and writes a
-tab-separated file (with timestamped filename via Log.save_file) with columns:
+comma-separated file (with a timestamp added to the filename via Log.save_file)
+with columns:
 
     source, chunks, chapter
 
 Usage examples:
-    python export_pdf_to_csv.py book.pdf -o output/
-    python export_pdf_to_csv.py book.pdf -o results/chunks.csv --chunk-size 500 --chunk-overlap 0
+    python src/export_pdf_to_csv.py book.pdf -o output/
+    python src/export_pdf_to_csv.py book.pdf -o results/chunks.csv --chunk-size 500 --chunk-overlap 0
 """
 
-import re
 import argparse
+import re
+import sys
 from pathlib import Path
+from typing import List, Optional, Sequence, Tuple
 
-try:
-    import pymupdf  # PyMuPDF
-except ImportError:
-    raise SystemExit("PyMuPDF is required. Install it with:  pip install pymupdf")
+import pandas as pd
+import pymupdf  # PyMuPDF
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 
-try:
-    from langchain_text_splitters import RecursiveCharacterTextSplitter
-except ImportError:
-    raise SystemExit(
-        "langchain-text-splitters is required. Install it with:\n"
-        "  pip install langchain-text-splitters"
-    )
+# Make `core` importable when run as `python src/export_pdf_to_csv.py`
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-try:
-    import pandas as pd
-except ImportError:
-    raise SystemExit("pandas is required. Install it with:  pip install pandas")
-
-from Helper import Log
+from core.Helper import Log  # noqa: E402
 
 
 # ----------------------------------------------------------------------
 # Chapter detection
 # ----------------------------------------------------------------------
+_ROMAN = r"(?=[IVX])X{0,3}(?:IX|IV|V?I{0,3})"  # I..XXXIX, upper case only
+
 CHAPTER_PATTERNS = [
-    # CHAPTER 1  /  Chapter 1: Title  /  CHAPTER I
-    r'^(?:CHAPTER|Chapter|CHAPT\.?)\s+([IVXLCDM]+|\d+)[\.\:\-\s]*(.*)$',
+    # CHAPTER 1  /  Chapter 1: Title  /  chapter IV
+    re.compile(r"^(?i:chapter|chapt\.?)\s+([IVXLCDM]+|\d+)(?![A-Za-z])[\.\:\-\s]*(.*)$"),
     # 1. Title  or  1 Title
-    r'^(\d+)[\.\:\-\s]+(.+)$',
-    # I. Title
-    r'^([IVXLCDM]+)[\.\:\-\s]+(.+)$',
+    re.compile(r"^(\d+)[\.\:\-\s]+(.+)$"),
+    # I. Title  (punctuation required so ordinary sentences are not headings)
+    re.compile(rf"^({_ROMAN})[\.\:\-]\s*(.+)$"),
 ]
 
 
-def detect_chapter(line: str):
+def detect_chapter(line: str) -> Optional[Tuple[str, str]]:
     """Return (number, title) if the line looks like a chapter heading."""
     line = line.strip()
     if not line or len(line) > 120:
         return None
     for pat in CHAPTER_PATTERNS:
-        m = re.match(pat, line, re.IGNORECASE)
+        m = pat.match(line)
         if m:
-            num = m.group(1).strip()
-            title = m.group(2).strip() if m.lastindex >= 2 else ""
-            return num, title
+            return m.group(1).strip(), m.group(2).strip()
     return None
 
 
-def discover_structure(pdf_path: Path):
-    """
-    Analyse the PDF and return a list of sections:
-    [
-        {"title": "...", "page_start": int, "page_end": int},
-        ...
-    ]
-    """
-    doc = pymupdf.open(pdf_path)
-    total_pages = len(doc)
+def read_pages(pdf_path: Path) -> List[str]:
+    """Plain text of every page, in order."""
+    with pymupdf.open(pdf_path) as doc:
+        return [page.get_text("text") for page in doc]
 
-    sections = []
+
+def discover_structure(pages: Sequence[str]) -> List[dict]:
+    """
+    Detect chapter headings in the page texts and return sections:
+    [{"title": "...", "page_start": int, "page_end": int}, ...]  (1-based pages)
+    """
+    sections: List[dict] = []
     seen_titles = set()
 
-    for page_idx in range(total_pages):
-        page_num = page_idx + 1  # 1-based
-        text = doc[page_idx].get_text("text")
-        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-
-        for line in lines:
+    for page_num, text in enumerate(pages, start=1):
+        for line in text.splitlines():
             detected = detect_chapter(line)
-            if detected:
-                num, raw_title = detected
-                if raw_title:
-                    title = f"Chapter {num}: {raw_title}"
-                else:
-                    title = f"Chapter {num}"
+            if not detected:
+                continue
+            num, raw_title = detected
+            title = f"Chapter {num}: {raw_title}" if raw_title else f"Chapter {num}"
+            if title in seen_titles:
+                continue
+            sections.append({"title": title, "page_start": page_num})
+            seen_titles.add(title)
 
-                if title in seen_titles:
-                    continue
-
-                sections.append({
-                    "title": title,
-                    "page_start": page_num
-                })
-                seen_titles.add(title)
-
-    doc.close()
-
-    # Compute page_end
     for i, sec in enumerate(sections):
-        if i + 1 < len(sections):
-            sec["page_end"] = sections[i + 1]["page_start"] - 1
-        else:
-            sec["page_end"] = total_pages
-
-        if sec["page_end"] < sec["page_start"]:
-            sec["page_end"] = sec["page_start"]
-
+        end = sections[i + 1]["page_start"] - 1 if i + 1 < len(sections) else len(pages)
+        sec["page_end"] = max(end, sec["page_start"])
     return sections
 
 
 # ----------------------------------------------------------------------
 # Text extraction & chunking
 # ----------------------------------------------------------------------
-def extract_text_for_range(doc, page_start: int, page_end: int) -> str:
-    """Extract plain text from a 1-based inclusive page range."""
-    total_pages = len(doc)
+def extract_text_for_range(pages: Sequence[str], page_start: int, page_end: int) -> str:
+    """Join the text of a 1-based inclusive page range."""
     start_idx = max(0, page_start - 1)
-    end_idx = min(total_pages - 1, page_end - 1)
-
-    if start_idx > end_idx:
-        return ""
-
-    texts = []
-    for page_idx in range(start_idx, end_idx + 1):
-        texts.append(doc[page_idx].get_text("text"))
-    return "\n".join(texts).strip()
+    end_idx = min(len(pages), page_end)
+    return "\n".join(pages[start_idx:end_idx]).strip()
 
 
 def chunk_text(text: str, chunk_size: int = 500, chunk_overlap: int = 0) -> list[str]:
@@ -155,93 +119,73 @@ def process_pdf(
     pdf_path: Path,
     chunk_size: int = 500,
     chunk_overlap: int = 0,
-) -> list[dict]:
+) -> List[dict]:
     """
     Detect chapters, extract text, chunk it, and return rows for CSV.
     Each row is a dict with keys: source, chunks, chapter
     """
     source_name = pdf_path.name
-    sections = discover_structure(pdf_path)
-
-    doc = pymupdf.open(pdf_path)
-    rows = []
+    pages = read_pages(pdf_path)
+    sections = discover_structure(pages)
 
     if not sections:
-        # Fallback: treat the whole document as a single chapter
-        print("No chapter headings detected – treating entire PDF as one section.")
-        full_text = extract_text_for_range(doc, 1, len(doc))
-        for chunk in chunk_text(full_text, chunk_size, chunk_overlap):
-            rows.append({
-                "source": source_name,
-                "chunks": chunk,
-                "chapter": "Full Document",
-            })
+        print("No chapter headings detected - treating entire PDF as one section.")
+        sections = [
+            {"title": "Full Document", "page_start": 1, "page_end": len(pages)}
+        ]
     else:
-        print(f"Detected {len(sections)} chapter(s). Chunking…")
-        for sec in sections:
-            title = sec["title"]
-            page_start = sec["page_start"]
-            page_end = sec["page_end"]
+        print(f"Detected {len(sections)} chapter(s). Chunking...")
 
-            text = extract_text_for_range(doc, page_start, page_end)
-            if not text:
-                print(f"  Skipping empty chapter: {title}")
-                continue
-
-            chapter_chunks = chunk_text(text, chunk_size, chunk_overlap)
-            print(f"  {title}: {len(chapter_chunks)} chunk(s)  (pages {page_start}-{page_end})")
-
-            for chunk in chapter_chunks:
-                rows.append({
-                    "source": source_name,
-                    "chunks": chunk,
-                    "chapter": title,
-                })
-
-    doc.close()
+    rows = []
+    for sec in sections:
+        text = extract_text_for_range(pages, sec["page_start"], sec["page_end"])
+        if not text:
+            print(f"  Skipping empty chapter: {sec['title']}")
+            continue
+        chapter_chunks = chunk_text(text, chunk_size, chunk_overlap)
+        print(
+            f"  {sec['title']}: {len(chapter_chunks)} chunk(s)  "
+            f"(pages {sec['page_start']}-{sec['page_end']})"
+        )
+        rows.extend(
+            {"source": source_name, "chunks": chunk, "chapter": sec["title"]}
+            for chunk in chapter_chunks
+        )
     return rows
 
 
 # ----------------------------------------------------------------------
 # Main
 # ----------------------------------------------------------------------
-def main():
+def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Extract chapters from a PDF, chunk the text with "
-                    "RecursiveCharacterTextSplitter, and save as TSV "
+                    "RecursiveCharacterTextSplitter, and save as CSV "
                     "(columns: source, chunks, chapter) using Log.save_file"
     )
-    parser.add_argument(
-        "input_filename",
-        help="Input PDF file"
-    )
+    parser.add_argument("input_filename", help="Input PDF file")
     parser.add_argument(
         "-o", "--output",
         required=True,
-        help="Output file path (or directory). A timestamp will be added to the "
+        help="Output file path (or directory). A timestamp is added to the "
              "filename via Log.save_file; if a directory is given the base name "
              "will be <pdf_stem>_chunks.csv"
     )
     parser.add_argument(
-        "--chunk-size",
-        type=int,
-        default=500,
+        "--chunk-size", type=int, default=500,
         help="Maximum characters per chunk (default: 500)"
     )
     parser.add_argument(
-        "--chunk-overlap",
-        type=int,
-        default=0,
+        "--chunk-overlap", type=int, default=0,
         help="Character overlap between consecutive chunks (default: 0)"
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     input_path = Path(args.input_filename)
     if not input_path.exists():
         raise SystemExit(f"File not found: {input_path}")
     if input_path.suffix.lower() != ".pdf":
         raise SystemExit("Input must be a PDF file.")
-
     if args.chunk_size < 50:
         raise SystemExit("--chunk-size must be at least 50")
     if args.chunk_overlap < 0 or args.chunk_overlap >= args.chunk_size:
@@ -249,31 +193,26 @@ def main():
 
     output_arg = Path(args.output)
     if output_arg.suffix.lower() == ".csv":
-        # User gave an explicit CSV path
         csv_path = output_arg
-        csv_path.parent.mkdir(parents=True, exist_ok=True)
     else:
-        # Treat as directory
-        output_arg.mkdir(parents=True, exist_ok=True)
         csv_path = output_arg / f"{input_path.stem}_chunks.csv"
 
-    print(f"Processing {input_path.name} …")
-    rows = process_pdf(
-        pdf_path=input_path,
-        chunk_size=args.chunk_size,
-        chunk_overlap=args.chunk_overlap,
-    )
+    print(f"Processing {input_path.name} ...")
+    try:
+        rows = process_pdf(input_path, args.chunk_size, args.chunk_overlap)
+    except Exception as exc:  # pymupdf raises various errors for corrupt files
+        raise SystemExit(f"Could not read {input_path}: {exc}") from exc
 
     if not rows:
         print("No text could be extracted. Nothing written.")
-        return
-
-    pdf_data = pd.DataFrame(rows)
+        return 1
 
     with Log.save_file(csv_path) as filename:
-        pdf_data.to_csv(filename, sep=",", index=False)
+        pd.DataFrame(rows).to_csv(filename, index=False)
 
     print(f"\nWrote {len(rows)} chunk(s)")
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

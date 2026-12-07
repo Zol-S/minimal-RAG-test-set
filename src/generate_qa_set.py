@@ -2,33 +2,36 @@
 """
 CLI Question Generator for RAG Failure Modes
 
-Converts the Jupyter notebook "Question generator for failure modes"
-into a command-line application.
+Samples chunks from a pre-chunked CSV for several failure-mode types and, unless
+--skip-generation is given, asks an LLM (via LiteLLM) for one question/answer pair
+per sample.
 
-Usage:
-  python generate_qa_set.py --input chunks.csv --output-dir ./output --source Laudon_MIS_17th.pdf
+Usage (from the project root):
+  python src/generate_qa_set.py --input chunks.csv --output-dir ./output
+  python src/generate_qa_set.py -i chunks.csv -o ./output --skip-generation --seed 1
 """
 
 from __future__ import annotations
 
 import argparse
-import json
-import os
+import re
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Sequence, Union
 
 import numpy as np
 import pandas as pd
-import yaml
 from pydantic import BaseModel
 from tqdm import tqdm
 
-# ---------------------------------------------------------------------------
-# Optional LiteLLM import (only required when actually generating questions)
-# ---------------------------------------------------------------------------
-try:
+# Make `core` importable when run as `python src/generate_qa_set.py`
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from core.config import load_llm_config  # noqa: E402
+from core.Helper import Log  # noqa: E402
+
+try:  # only required when actually generating questions
     import litellm
 except ImportError:
     litellm = None  # type: ignore
@@ -38,165 +41,89 @@ except ImportError:
 # Sampling helpers
 # ===========================================================================
 
+def sample_random(df: pd.DataFrame, num_entries: int) -> pd.DataFrame:
+    """Uniform random sample of up to ``num_entries`` rows."""
+    if num_entries < 1:
+        raise ValueError("num_entries must be a positive integer")
+    return df.sample(n=min(num_entries, len(df))).reset_index(drop=True)
+
+
 def sample_stratified(
     df: pd.DataFrame,
     num_entries: int,
-    stratification_base: Union[str, List[str]],
+    stratification_base: Union[str, Sequence[str]],
 ) -> pd.DataFrame:
     """
-    Perform stratified sampling on a DataFrame.
+    Stratified sample of ``num_entries`` rows, proportional to the strata sizes.
 
-    Parameters
-    ----------
-    df : pd.DataFrame
-        The input DataFrame.
-    num_entries : int
-        Desired number of samples (total size of the returned sample).
-    stratification_base : str or list of column names
-        Column name (or list of column names) used to define the strata.
-
-    Returns
-    -------
-    pd.DataFrame
-        A stratified sample of approximately `num_entries` rows.
+    ``stratification_base`` is a column name or a list of column names. When
+    ``num_entries`` >= len(df) the whole frame is returned.
     """
-    if not isinstance(stratification_base, (str, list, tuple)):
+    if isinstance(stratification_base, str):
+        by: Union[str, List[str]] = stratification_base
+        columns = [stratification_base]
+    elif isinstance(stratification_base, (list, tuple)):
+        columns = list(stratification_base)
+        by = columns if len(columns) > 1 else columns[0]
+    else:
         raise TypeError(
             "stratification_base must be a column name (str) or a list of column names"
         )
 
-    if isinstance(stratification_base, str):
-        stratification_base = [stratification_base]
-
-    missing = [col for col in stratification_base if col not in df.columns]
+    missing = [col for col in columns if col not in df.columns]
     if missing:
         raise KeyError(f"Column(s) not found in DataFrame: {missing}")
-
-    if num_entries <= 0:
+    if num_entries < 1:
         raise ValueError("num_entries must be a positive integer")
-
     if num_entries >= len(df):
         return df.copy()
 
-    strata_counts = df.groupby(stratification_base).size()
-    strata_proportions = strata_counts / len(df)
-
-    sample_sizes = (strata_proportions * num_entries).apply(np.floor).astype(int)
-    remainder = num_entries - sample_sizes.sum()
-
+    counts = df.groupby(by).size()
+    exact = counts / len(df) * num_entries
+    sizes = np.floor(exact).astype(int)
+    remainder = num_entries - int(sizes.sum())
     if remainder > 0:
-        fractional_parts = (strata_proportions * num_entries) - sample_sizes
-        extra_idx = fractional_parts.nlargest(remainder).index
-        sample_sizes.loc[extra_idx] += 1
+        sizes.loc[(exact - sizes).nlargest(remainder).index] += 1
 
-    samples = []
-    for stratum, size in sample_sizes.items():
-        if size == 0:
-            continue
-        if len(stratification_base) == 1:
-            mask = df[stratification_base[0]] == stratum
-        else:
-            mask = True
-            for col, val in zip(
-                stratification_base, stratum if isinstance(stratum, tuple) else [stratum]
-            ):
-                mask &= df[col] == val
-
-        stratum_df = df[mask]
-        size = min(size, len(stratum_df))
-        samples.append(stratum_df.sample(n=size, replace=False))
-
+    samples = [
+        group.sample(n=min(int(sizes.loc[key]), len(group)))
+        for key, group in df.groupby(by)
+        if sizes.loc[key] > 0
+    ]
     if not samples:
         return df.iloc[0:0].copy()
-
-    result = pd.concat(samples, axis=0)
-    return result.sample(frac=1).reset_index(drop=True)
+    return pd.concat(samples).sample(frac=1).reset_index(drop=True)
 
 
-def sample_stratified_percentage(
-    df: pd.DataFrame,
-    coverage: float,
-    stratification_base: str,
-) -> pd.DataFrame:
-    """
-    Sample a fraction of the DataFrame while selecting almost equal numbers
-    of rows from every group of the stratification column.
-    """
-    if not 0.0 < coverage <= 1.0:
-        raise ValueError("coverage must be a float in the interval (0, 1]")
-
-    if stratification_base not in df.columns:
-        raise ValueError(f"Column '{stratification_base}' not found in DataFrame")
-
-    if df.empty:
-        return df.copy()
-
-    n_total = max(1, int(round(len(df) * coverage)))
-    groups = df[stratification_base].unique()
-    n_groups = len(groups)
-
-    if n_groups == 0:
-        return df.copy()
-
-    base = n_total // n_groups
-    remainder = n_total % n_groups
-
-    sampled_parts = []
-    for i, group_value in enumerate(groups):
-        group_df = df[df[stratification_base] == group_value]
-        target = base + (1 if i < remainder else 0)
-        n_to_sample = min(target, len(group_df))
-        if n_to_sample > 0:
-            sampled_parts.append(group_df.sample(n=n_to_sample, random_state=None))
-
-    if not sampled_parts:
-        return df.iloc[0:0].copy()
-
-    return pd.concat(sampled_parts, ignore_index=True)
+def _group_row(sampled: pd.DataFrame, column: str) -> Dict[str, List[str]]:
+    return {
+        "source": sampled["source"].astype(str).tolist(),
+        "chunks": sampled[column].astype(str).tolist(),
+        "chapter": sampled["chapter"].astype(str).tolist(),
+    }
 
 
 def sample_multiple(
     df: pd.DataFrame,
     num_chunks: int,
     num_entries: int,
-    column: str,
-    *,
-    replace: bool = False,
+    column: str = "chunks",
 ) -> pd.DataFrame:
     """
-    Sample groups of rows from a DataFrame and return a summary DataFrame.
-
-    For each group, the values of the specified column are collected into a list.
-    Also collects the corresponding chapter values.
+    Draw ``num_entries`` groups of ``num_chunks`` distinct rows. Each output row holds
+    the ``source``, ``chunks`` and ``chapter`` values of its group as lists.
     """
-    if not isinstance(df, pd.DataFrame):
-        raise TypeError("df must be a pandas DataFrame")
     if column not in df.columns:
         raise ValueError(f"Column '{column}' not found in DataFrame")
-    if num_chunks < 1:
-        raise ValueError("num_chunks must be a positive integer")
-    if num_entries < 1:
-        raise ValueError("num_entries must be a positive integer")
-    if not replace and num_chunks > len(df):
+    if num_chunks < 1 or num_entries < 1:
+        raise ValueError("num_chunks and num_entries must be positive integers")
+    if num_chunks > len(df):
         raise ValueError(
-            f"num_chunks ({num_chunks}) cannot exceed the number of rows "
-            f"in df ({len(df)}) when replace=False"
+            f"num_chunks ({num_chunks}) cannot exceed the number of rows ({len(df)})"
         )
-
-    results = []
-    for _ in range(num_entries):
-        sampled = df.sample(n=num_chunks, replace=replace)
-
-        results.append(
-            {
-                "num_chunks": num_chunks,
-                "source": sampled["source"].astype(str).tolist(),
-                "chunks": sampled[column].astype(str).tolist(),
-                "chapter": sampled["chapter"].astype(str).tolist(),
-            }
-        )
-
-    return pd.DataFrame(results)
+    return pd.DataFrame(
+        [_group_row(df.sample(n=num_chunks), column) for _ in range(num_entries)]
+    )
 
 
 def sample_cross_section(
@@ -206,37 +133,21 @@ def sample_cross_section(
     column: str = "chunks",
 ) -> pd.DataFrame:
     """
-    Sample groups of rows that preferably come from different chapters/sections.
-    Falls back to ordinary sampling when fewer distinct chapters exist.
+    Like :func:`sample_multiple`, but each group takes one chunk from each of
+    ``num_chunks`` different chapters when enough chapters exist.
     """
-    if "chapter" not in df.columns:
-        return sample_multiple(df, num_chunks=num_chunks, num_entries=num_entries, column=column)
-
-    results = []
     chapters = df["chapter"].unique().tolist()
+    if len(chapters) < num_chunks:
+        return sample_multiple(df, num_chunks, num_entries, column)
 
+    rows = []
     for _ in range(num_entries):
-        # Prefer one chunk per distinct chapter when possible
-        if len(chapters) >= num_chunks:
-            chosen_chapters = np.random.choice(chapters, size=num_chunks, replace=False)
-            sampled_rows = []
-            for ch in chosen_chapters:
-                pool = df[df["chapter"] == ch]
-                sampled_rows.append(pool.sample(n=1))
-            sampled = pd.concat(sampled_rows, ignore_index=True)
-        else:
-            sampled = df.sample(n=min(num_chunks, len(df)), replace=False)
-
-        results.append(
-            {
-                "num_chunks": len(sampled),
-                "source": sampled["source"].astype(str).tolist(),
-                "chunks": sampled[column].astype(str).tolist(),
-                "chapter": sampled["chapter"].astype(str).tolist(),
-            }
+        chosen = np.random.choice(chapters, size=num_chunks, replace=False)
+        sampled = pd.concat(
+            [df[df["chapter"] == ch].sample(n=1) for ch in chosen], ignore_index=True
         )
-
-    return pd.DataFrame(results)
+        rows.append(_group_row(sampled, column))
+    return pd.DataFrame(rows)
 
 
 # ===========================================================================
@@ -247,100 +158,34 @@ def perform_content_sampling(
     chunks_df: pd.DataFrame,
     num_entries: int = 10,
 ) -> pd.DataFrame:
-    """
-    Run the sampling strategies for all failure-mode types and merge them.
-    """
-    # --- Single-hop ---
-    pdf_single = sample_stratified(
-        df=chunks_df,
-        num_entries=num_entries,
-        stratification_base="chapter",
-    )
-    pdf_single = pdf_single.copy()
-    pdf_single["type"] = "single-hop"
+    """Run the sampling strategy of every failure-mode type and merge the results."""
+    df = chunks_df.copy()
+    df["chunks"] = df["chunks"].fillna("").astype(str)
+    df = df[df["chunks"].str.strip() != ""]
+    df["chapter"] = df["chapter"].fillna("unknown")
+    df["source"] = df["source"].fillna("unknown")
+    if df.empty:
+        raise ValueError("Input has no non-empty chunks to sample from.")
 
-    # --- Multi-hop ---
-    pdf_multi = sample_multiple(
-        chunks_df,
-        num_chunks=2,
-        num_entries=num_entries,
-        column="chunks",
-    )
-    pdf_multi["type"] = "multi-hop"
-
-    # --- Negative / Unsupported questions ---
-    pdf_unsupported = sample_stratified(
-        chunks_df,
-        num_entries=num_entries,
-        stratification_base="chunks",
-    )
-    pdf_unsupported = pdf_unsupported.copy()
-    pdf_unsupported["type"] = "negative_unsupported_questions"
-
-    # --- Linguistic complexity ---
-    pdf_complexity = sample_stratified(
-        chunks_df,
-        num_entries=num_entries,
-        stratification_base="chunks",
-    )
-    pdf_complexity = pdf_complexity.copy()
-    pdf_complexity["type"] = "linguistic_complexity"
-
-    # --- Document maximization ---
-    # Sample a larger number of chunks so the generated question must draw
-    # on extensive documentation.
-    pdf_docmax = sample_multiple(
-        chunks_df,
-        num_chunks=5,
-        num_entries=num_entries,
-        column="chunks",
-    )
-    pdf_docmax["type"] = "document_maximization"
-
-    # --- Cross-section synthesis ---
-    # Prefer chunks that come from different chapters / sections.
-    pdf_cross = sample_cross_section(
-        chunks_df,
-        num_chunks=3,
-        num_entries=num_entries,
-        column="chunks",
-    )
-    pdf_cross["type"] = "cross_section_synthesis"
-
-    # --- Ambiguous (underspecified) questions ---
-    pdf_ambiguous = sample_stratified(
-        chunks_df,
-        num_entries=num_entries,
-        stratification_base="chapter",
-    )
-    pdf_ambiguous = pdf_ambiguous.copy()
-    pdf_ambiguous["type"] = "ambiguous"
-
-    # --- Terminological variation ---
-    pdf_term = sample_stratified(
-        chunks_df,
-        num_entries=num_entries,
-        stratification_base="chapter",
-    )
-    pdf_term = pdf_term.copy()
-    pdf_term["type"] = "terminological_variation"
-
-    # --- Merge ---
-    # Align columns: single-hop / unsupported / complexity / ambiguous /
-    # terminological have scalar chapter & chunks while multi-chunk types
-    # have lists.
-    frames = [
-        pdf_single[["type", "source", "chapter", "chunks"]],
-        pdf_multi[["type", "source", "chapter", "chunks"]],
-        pdf_unsupported[["type", "source", "chapter", "chunks"]],
-        pdf_complexity[["type", "source", "chapter", "chunks"]],
-        pdf_docmax[["type", "source", "chapter", "chunks"]],
-        pdf_cross[["type", "source", "chapter", "chunks"]],
-        pdf_ambiguous[["type", "source", "chapter", "chunks"]],
-        pdf_term[["type", "source", "chapter", "chunks"]],
-    ]
-    pdf_all = pd.concat(frames, ignore_index=True)
-    return pdf_all
+    # type -> sampler. Order is the output order.
+    # linguistic_complexity is sampled at random: the Flesch-ranking its prompt
+    # describes is not implemented.
+    samplers = {
+        "single-hop": lambda: sample_stratified(df, num_entries, "chapter"),
+        "multi-hop": lambda: sample_multiple(df, 2, num_entries),
+        "negative_unsupported_questions": lambda: sample_random(df, num_entries),
+        "linguistic_complexity": lambda: sample_random(df, num_entries),
+        "document_maximization": lambda: sample_multiple(df, 5, num_entries),
+        "cross_section_synthesis": lambda: sample_cross_section(df, 3, num_entries),
+        "ambiguous": lambda: sample_stratified(df, num_entries, "chapter"),
+        "terminological_variation": lambda: sample_stratified(df, num_entries, "chapter"),
+    }
+    frames = []
+    for qtype, sampler in samplers.items():
+        frame = sampler()[["source", "chapter", "chunks"]].copy()
+        frame.insert(0, "type", qtype)
+        frames.append(frame)
+    return pd.concat(frames, ignore_index=True)
 
 
 # ===========================================================================
@@ -534,31 +379,39 @@ def call_llm_json(
     message: str,
     model: str,
     max_tokens: int = 1024,
+    api_key: Optional[str] = None,
+    api_base: Optional[str] = None,
+    timeout: float = 120.0,
+    num_retries: int = 2,
 ) -> Dict[str, Any]:
     """Call the LLM and parse a structured JSON response."""
     if litellm is None:
-        raise RuntimeError(
-            "litellm is not installed. Install it with: pip install litellm"
-        )
+        raise RuntimeError("litellm is not installed. Install it with: uv sync")
 
     start = time.perf_counter()
+    kwargs: Dict[str, Any] = {}
+    if api_key:
+        kwargs["api_key"] = api_key
+    if api_base:
+        kwargs["api_base"] = api_base
 
     response = litellm.completion(
         model=model,
         max_tokens=max_tokens,
         messages=[{"role": "user", "content": message}],
         response_format=GeneratedQuestionAnswer,
+        timeout=timeout,
+        num_retries=num_retries,
+        **kwargs,
     )
-
     elapsed = time.perf_counter() - start
 
     parsed = GeneratedQuestionAnswer.model_validate_json(
         response.choices[0].message.content
     )
-
     return {
-        "question": parsed.question,
-        "answer": parsed.answer,
+        "question": parsed.question.strip(),
+        "answer": parsed.answer.strip(),
         "model": model,
         "input_token_count": response.usage.prompt_tokens,
         "output_token_count": response.usage.completion_tokens,
@@ -570,183 +423,131 @@ def generate_questions(
     df: pd.DataFrame,
     model: str,
     max_tokens: int = 1024,
+    api_key: Optional[str] = None,
+    api_base: Optional[str] = None,
 ) -> pd.DataFrame:
-    """Generate a question/answer pair for every row in the dataframe."""
-    df = df.copy()
-    df["question"] = ""
-    df["answer"] = ""
-    df["model"] = ""
-    df["input_token_count"] = 0
-    df["output_token_count"] = 0
-    df["elapsed_time"] = 0.0
+    """
+    Generate a question/answer pair for every row.
 
-    for i in tqdm(range(len(df)), desc="Generating questions"):
-        row = df.iloc[i]
-        if isinstance(row["chunks"], list):
-            context = "|".join(row["chunks"])
-        else:
-            context = str(row["chunks"])
-
-        prompt_type = row["type"]
-        instruction = QUESTION_PROMPTS.get(prompt_type, QUESTION_PROMPTS["single-hop"])
-
+    Rows whose generation fails (or returns an empty question) are dropped with a
+    warning instead of being kept as fake questions.
+    """
+    records: List[Dict[str, Any]] = []
+    failed = 0
+    for row in tqdm(df.to_dict("records"), desc="Generating questions"):
+        chunks = row["chunks"]
+        context = "|".join(chunks) if isinstance(chunks, list) else str(chunks)
+        instruction = QUESTION_PROMPTS.get(row["type"], QUESTION_PROMPTS["single-hop"])
         message = GENERIC_PROMPT.format(instruction=instruction, context=context)
-
         try:
-            response = call_llm_json(message, model=model, max_tokens=max_tokens)
-            df.loc[df.index[i], "question"] = response.get("question", "")
-            df.loc[df.index[i], "answer"] = response.get("answer", "")
-            df.loc[df.index[i], "model"] = response.get("model", "")
-            df.loc[df.index[i], "input_token_count"] = response.get(
-                "input_token_count", 0
+            result = call_llm_json(
+                message,
+                model=model,
+                max_tokens=max_tokens,
+                api_key=api_key,
+                api_base=api_base,
             )
-            df.loc[df.index[i], "output_token_count"] = response.get(
-                "output_token_count", 0
-            )
-            df.loc[df.index[i], "elapsed_time"] = response.get("elapsed_time", 0.0)
+            if not result["question"]:
+                raise ValueError("empty question")
         except Exception as exc:
-            print(f"\n[ERROR] Row {i} ({prompt_type}): {exc}", file=sys.stderr)
-            df.loc[df.index[i], "question"] = f"[GENERATION_FAILED] {exc}"
-            df.loc[df.index[i], "answer"] = ""
+            failed += 1
+            tqdm.write(f"[warn] Generation failed for a {row['type']} sample: {exc}")
+            continue
+        records.append({**row, **result})
 
-    return df
-
-
-# ===========================================================================
-# Config helpers
-# ===========================================================================
-
-def load_llm_config(
-    config_path: Optional[str],
-    entry: str,
-) -> str:
-    """
-    Load model name (and optionally set API key) from a YAML config file.
-
-    Expected structure:
-        claude_5_5:
-          provider: claude-haiku-5-5   # or any litellm model string
-          api_key: sk-...
-    """
-    if config_path is None:
-        # Fall back to environment
-        model = os.environ.get("LLM_MODEL")
-        if not model:
-            raise ValueError(
-                "No --llm-config provided and LLM_MODEL environment variable is not set."
-            )
-        return model
-
-    path = Path(config_path)
-    if not path.exists():
-        raise FileNotFoundError(f"LLM config file not found: {config_path}")
-
-    with open(path, "r", encoding="utf-8") as fh:
-        config = yaml.safe_load(fh)
-
-    if entry not in config:
-        raise KeyError(
-            f"Entry '{entry}' not found in {config_path}. "
-            f"Available keys: {list(config.keys())}"
-        )
-
-    entry_cfg = config[entry]
-    model = entry_cfg.get("provider") or entry_cfg.get("model")
-    if not model:
-        raise ValueError(f"No 'provider' or 'model' key under '{entry}' in config.")
-
-    # Set common API keys if present
-    if "api_key" in entry_cfg:
-        # Heuristic: Anthropic keys start with sk-ant- or are long; OpenAI with sk-
-        key = entry_cfg["api_key"]
-        if "anthropic" in model.lower() or "claude" in model.lower():
-            os.environ["ANTHROPIC_API_KEY"] = key
-        else:
-            os.environ.setdefault("OPENAI_API_KEY", key)
-
-    return model
+    if failed:
+        print(f"[warn] {failed} of {len(df)} generations failed and were dropped.", file=sys.stderr)
+    return pd.DataFrame(records, columns=[*df.columns, "question", "answer", "model",
+                                          "input_token_count", "output_token_count",
+                                          "elapsed_time"])
 
 
 # ===========================================================================
 # CLI
 # ===========================================================================
 
-def parse_args() -> argparse.Namespace:
+def _positive_int(value: str) -> int:
+    n = int(value)
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be >= 1")
+    return n
+
+
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Generate a RAG failure-mode question set from pre-chunked text. "
-            "Performs stratified sampling (single-hop, multi-hop, "
-            "negative-unsupported, linguistic-complexity, document-maximization, "
-            "cross-section-synthesis, ambiguous, terminological-variation) "
-            "and optionally calls an LLM to produce question/answer pairs."
+            "Samples chunks for single-hop, multi-hop, negative-unsupported, "
+            "linguistic-complexity, document-maximization, cross-section-synthesis, "
+            "ambiguous and terminological-variation questions and optionally calls "
+            "an LLM to produce the question/answer pairs."
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-
     parser.add_argument(
-        "--input",
-        "-i",
-        required=True,
-        help="Path to the input CSV (must contain columns 'chunks' and 'chapter').",
+        "--input", "-i", required=True,
+        help="Path to the input CSV (must contain columns 'source', 'chunks' and 'chapter').",
     )
     parser.add_argument(
-        "--output-dir",
-        "-o",
-        required=True,
+        "--output-dir", "-o", required=True,
         help="Directory where the resulting QA CSV will be written.",
     )
     parser.add_argument(
-        "--num-entries",
-        "-n",
-        type=int,
-        default=10,
+        "--num-entries", "-n", type=_positive_int, default=10,
         help="Number of samples to draw for each failure-mode type.",
     )
     parser.add_argument(
-        "--llm-config",
-        default=None,
-        help="Path to llm_config.yaml (optional). If omitted, uses LLM_MODEL env var.",
+        "--llm-config", default=None,
+        help="Path to llm.yaml (optional). If omitted, uses the LLM_MODEL env var.",
     )
     parser.add_argument(
-        "--llm-entry",
-        default="claude_5_5",
+        "--llm-entry", default="claude_5_5",
         help="Key inside the YAML config that selects the model / API key.",
     )
     parser.add_argument(
-        "--model",
-        default=None,
+        "--model", default=None,
         help="Override the model name (litellm format). Takes precedence over config.",
     )
     parser.add_argument(
-        "--max-tokens",
-        type=int,
-        default=1024,
+        "--max-tokens", type=_positive_int, default=1024,
         help="Maximum tokens for each LLM completion.",
     )
     parser.add_argument(
-        "--skip-generation",
-        action="store_true",
+        "--skip-generation", action="store_true",
         help="Only perform sampling + merge; do not call the LLM.",
     )
     parser.add_argument(
-        "--seed",
-        type=int,
-        default=None,
+        "--seed", type=int, default=None,
         help="Random seed for reproducibility of sampling.",
     )
+    return parser.parse_args(argv)
 
-    return parser.parse_args()
+
+def _resolve_llm(args: argparse.Namespace) -> Dict[str, Optional[str]]:
+    """Model name plus optional credentials from --model / --llm-config / LLM_MODEL."""
+    import os
+
+    cfg: Dict[str, Any] = {}
+    if args.llm_config:
+        cfg = load_llm_config(args.llm_config, args.llm_entry)
+    model = args.model or cfg.get("provider") or os.environ.get("LLM_MODEL")
+    if not model:
+        raise ValueError(
+            "No model: pass --model or --llm-config, or set the LLM_MODEL environment variable."
+        )
+    return {
+        "model": model,
+        "api_key": cfg.get("api_key") or None,
+        "api_base": cfg.get("base_url") or None,
+    }
 
 
-def main() -> int:
-    args = parse_args()
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = parse_args(argv)
 
     if args.seed is not None:
         np.random.seed(args.seed)
 
-    # ------------------------------------------------------------------
-    # 1. Load & validate input CSV
-    # ------------------------------------------------------------------
     input_path = Path(args.input)
     if not input_path.exists():
         print(f"ERROR: Input file not found: {input_path}", file=sys.stderr)
@@ -754,82 +555,59 @@ def main() -> int:
 
     print(f"Loading CSV: {input_path}")
     chunks_df = pd.read_csv(input_path)
-
-    required_cols = {"source", "chunks", "chapter"}
-    missing = required_cols - set(chunks_df.columns)
+    missing = {"source", "chunks", "chapter"} - set(chunks_df.columns)
     if missing:
         print(
             f"ERROR: Input CSV is missing required column(s): {sorted(missing)}",
             file=sys.stderr,
         )
         return 1
+    print(f"  -> {len(chunks_df)} rows, columns: {list(chunks_df.columns)}")
 
-    print(f"  → {len(chunks_df)} rows, columns: {list(chunks_df.columns)}")
-
-    # ------------------------------------------------------------------
-    # 2. Content sampling
-    # ------------------------------------------------------------------
     print(f"\nPerforming content sampling (n={args.num_entries} per type)...")
-    pdf_all = perform_content_sampling(chunks_df, num_entries=args.num_entries)
+    try:
+        pdf_all = perform_content_sampling(chunks_df, num_entries=args.num_entries)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
     print("  Type distribution:")
     print(pdf_all["type"].value_counts().to_string())
-    coverage = pdf_all.shape[0] / max(len(chunks_df), 1) * 100
-    print(f"  Overall coverage relative to input: {coverage:.2f}%")
 
-    # ------------------------------------------------------------------
-    # 3. Question generation (optional)
-    # ------------------------------------------------------------------
     if args.skip_generation:
-        print("\n--skip-generation set → skipping LLM calls.")
+        print("\n--skip-generation set -> skipping LLM calls.")
     else:
-        # Resolve model
-        if args.model:
-            model = args.model
-        else:
-            try:
-                model = load_llm_config(args.llm_config, args.llm_entry)
-            except Exception as exc:
-                print(f"ERROR resolving LLM model: {exc}", file=sys.stderr)
-                return 1
-
-        print(f"\nGenerating questions with model: {model}")
+        try:
+            llm = _resolve_llm(args)
+        except (OSError, KeyError, ValueError) as exc:
+            print(f"ERROR resolving LLM model: {exc}", file=sys.stderr)
+            return 1
+        print(f"\nGenerating questions with model: {llm['model']}")
         pdf_all = generate_questions(
-            pdf_all, model=model, max_tokens=args.max_tokens
+            pdf_all,
+            model=llm["model"],
+            max_tokens=args.max_tokens,
+            api_key=llm["api_key"],
+            api_base=llm["api_base"],
         )
+        if pdf_all.empty:
+            print("ERROR: no question could be generated.", file=sys.stderr)
+            return 1
 
-    # ------------------------------------------------------------------
-    # 4. Save
-    # ------------------------------------------------------------------
-    out_dir = Path(args.output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    # Build a clean filename
+    # Output filename from the first source, restricted to safe characters
     source = pdf_all.loc[0, "source"]
-    # source may be a list for multi-chunk types; normalise
     if isinstance(source, list):
         source = source[0] if source else "unknown"
-    out_file = out_dir / f"qa_set_{source}.csv"
+    safe_source = re.sub(r"[^\w.\- ]", "_", Path(str(source)).name) or "unknown"
+    out_file = Path(args.output_dir) / f"qa_set_{safe_source}.csv"
 
     cols = [
-        "type",
-        "source",
-        "chapter",
-        "question",
-        "chunks",
-        "answer",
-        "model",
-        "input_token_count",
-        "output_token_count",
-        "elapsed_time",
+        "type", "source", "chapter", "question", "chunks", "answer",
+        "model", "input_token_count", "output_token_count", "elapsed_time",
     ]
-    # Keep only columns that exist (in case generation was skipped)
     cols = [c for c in cols if c in pdf_all.columns]
-
-    from core.Helper import Log
     with Log.save_file(out_file) as filename:
-        pdf_all[cols].to_csv(filename, sep=",", index=False)
-
+        pdf_all[cols].to_csv(filename, index=False)
     return 0
 
 

@@ -6,12 +6,16 @@ import os
 import re
 import sys
 import time
+import warnings
 from collections import Counter
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 import pandas as pd
+
+from .data_prep import cell_text, chunk_score, chunk_to_text, parse_generation_chunks
 
 # ---------------------------------------------------------------------------
 # Optional heavy imports (graceful degradation)
@@ -35,8 +39,6 @@ except ImportError:
     pass
 
 try:
-    from datasets import Dataset  # noqa: F401
-    from ragas import evaluate as ragas_evaluate  # noqa: F401
     from ragas.llms import llm_factory
     from ragas.embeddings.base import embedding_factory
     from ragas.metrics.collections import (
@@ -58,7 +60,7 @@ try:
     )
     HAS_RAGAS = True
 except ImportError as e:
-    print(f"[warn] RAGAS / datasets not fully available: {e}", file=sys.stderr)
+    print(f"[warn] RAGAS not fully available: {e}", file=sys.stderr)
 
 try:
     from ranx import Qrels, Run, evaluate as ranx_evaluate
@@ -70,15 +72,32 @@ try:
     import nltk
     from nltk.translate.bleu_score import SmoothingFunction, sentence_bleu
     from nltk.tokenize import word_tokenize
-
-    for res in ("punkt", "punkt_tab", "wordnet"):
-        try:
-            nltk.data.find(f"tokenizers/{res}" if "punkt" in res else f"corpora/{res}")
-        except LookupError:
-            nltk.download(res, quiet=True)
     HAS_NLTK = True
-except Exception:
+except ImportError:
     pass
+
+
+@lru_cache(maxsize=1)
+def _nltk_ready() -> bool:
+    """True when the NLTK tokenizer data is present (downloaded once, on first use)."""
+    if not HAS_NLTK:
+        return False
+    try:
+        nltk.data.find("tokenizers/punkt_tab")
+        return True
+    except LookupError:
+        pass
+    try:
+        if nltk.download("punkt_tab", quiet=True):
+            return True
+    except Exception:
+        pass
+    print(
+        "[warn] NLTK 'punkt_tab' data is unavailable; BLEU will be empty. "
+        "Install it with: python -m nltk.downloader punkt_tab",
+        file=sys.stderr,
+    )
+    return False
 
 
 @dataclass
@@ -101,17 +120,25 @@ def estimate_tokens(text: str) -> int:
     return max(1, len(text) // 4)
 
 
-def count_tokens_tiktoken(text: str, model: str = "gpt-4o") -> int:
-    if not HAS_TIKTOKEN or not text:
-        return estimate_tokens(text)
+@lru_cache(maxsize=None)
+def _get_encoding(model: str):
+    """tiktoken encoding for *model*; None when unavailable (looked up once)."""
+    if not HAS_TIKTOKEN:
+        return None
     try:
-        enc = tiktoken.encoding_for_model(model)
+        return tiktoken.encoding_for_model(model)
     except Exception:
         try:
-            enc = tiktoken.get_encoding("cl100k_base")
+            return tiktoken.get_encoding("cl100k_base")
         except Exception:
-            return estimate_tokens(text)
-    return len(enc.encode(text))
+            return None
+
+
+def count_tokens_tiktoken(text: str, model: str = "gpt-4o") -> int:
+    if not text:
+        return 0
+    enc = _get_encoding(model)
+    return len(enc.encode(text)) if enc else estimate_tokens(text)
 
 
 def estimate_kwargs_tokens(kwargs: Dict[str, Any], model: str = "gpt-4o") -> int:
@@ -132,13 +159,16 @@ def estimate_kwargs_tokens(kwargs: Dict[str, Any], model: str = "gpt-4o") -> int
 # ---------------------------------------------------------------------------
 
 def compute_bleu(pred: str, ref: str) -> float:
-    if not HAS_NLTK or not pred or not ref:
+    if not pred or not ref or not _nltk_ready():
         return np.nan
     try:
         ref_toks = [word_tokenize(ref.lower())]
         pred_toks = word_tokenize(pred.lower())
         smoothie = SmoothingFunction().method1
-        return float(sentence_bleu(ref_toks, pred_toks, smoothing_function=smoothie))
+        with warnings.catch_warnings():
+            # short hypotheses trigger a "0 counts of n-gram overlaps" warning per call
+            warnings.simplefilter("ignore")
+            return float(sentence_bleu(ref_toks, pred_toks, smoothing_function=smoothie))
     except Exception:
         return np.nan
 
@@ -201,6 +231,14 @@ def compute_chrf(pred: str, ref: str, n: int = 6, beta: float = 2.0) -> float:
         return np.nan
 
 
+# metric name -> function(pred, ref); iteration order is the output column order
+LEXICAL_FUNCTIONS = {
+    "metric_bleu": compute_bleu,
+    "metric_chrf": compute_chrf,
+    "metric_rouge_l": compute_rouge_l,
+}
+
+
 def timed_lexical(fn, pred: str, ref: str) -> MetricResult:
     """Run a pure-lexical metric and record latency (tokens = 0)."""
     t0 = time.perf_counter()
@@ -239,21 +277,27 @@ class RankingMetrics:
         self.k_values = list(k_values)
         self.relevance_threshold = relevance_threshold
 
+    @property
+    def metric_names(self) -> List[str]:
+        return (
+            ["mrr", "map"]
+            + [f"ndcg@{k}" for k in self.k_values]
+            + [f"map@{k}" for k in self.k_values]
+        )
+
     def compute(
         self,
         rows: List[Dict[str, Any]],
         is_relevant_fn,
     ) -> Dict[str, MetricResult]:
-        metric_names = (
-            ["mrr", "map"]
-            + [f"ndcg@{k}" for k in self.k_values]
-            + [f"map@{k}" for k in self.k_values]
-        )
-        empty = {m: MetricResult(value=None) for m in metric_names}
-        if not HAS_RANX:
-            return empty
+        """Score a set of questions.
 
-        from .data_prep import parse_generation_chunks  # local import to avoid cycles
+        Each row needs ``answer`` (gold answer), ``chunks`` (gold context text, may be
+        empty) and ``generation_chunks`` (retrieved chunks: list or its string form).
+        """
+        metric_names = self.metric_names
+        if not HAS_RANX:
+            return {m: MetricResult(value=None) for m in metric_names}
 
         t0 = time.perf_counter()
         qrels_dict: Dict[str, Dict[str, int]] = {}
@@ -261,15 +305,17 @@ class RankingMetrics:
 
         for i, row in enumerate(rows):
             qid = f"q{i}"
-            gold_ctx = str(row.get("chunks") or "")
-            gold_ans = str(row.get("answer") or "")
-            gen_chunks = parse_generation_chunks(row.get("generation_chunks"))
+            gold_ctx = cell_text(row.get("chunks"))
+            gold_ans = cell_text(row.get("answer"))
 
-            rels = {}
-            for c in gen_chunks:
-                cid = str(c.get("chunk_id", id(c)))
+            rels: Dict[str, int] = {}
+            ranking: Dict[str, float] = {}
+            for pos, c in enumerate(parse_generation_chunks(row.get("generation_chunks"))):
+                cid = str(c.get("chunk_id", pos))
+                score = chunk_score(c)
+                ranking[cid] = max(score, ranking.get(cid, score))
                 if is_relevant_fn(
-                    str(c.get("text", "")),
+                    chunk_to_text(c),
                     gold_ctx,
                     gold_ans,
                     threshold=self.relevance_threshold,
@@ -277,13 +323,6 @@ class RankingMetrics:
                     rels[cid] = 1
             if rels:
                 qrels_dict[qid] = rels
-
-            ranking = {}
-            for c in sorted(
-                gen_chunks, key=lambda x: float(x.get("score", 0.0)), reverse=True
-            ):
-                cid = str(c.get("chunk_id", id(c)))
-                ranking[cid] = float(c.get("score", 0.0))
             if ranking:
                 run_dict[qid] = ranking
 
@@ -297,19 +336,16 @@ class RankingMetrics:
 
         try:
             results = ranx_evaluate(qrels, run, metric_names, make_comparable=True)
-            return {
-                m: MetricResult(
-                    value=(
-                        float(results.get(m, np.nan))
-                        if not np.isnan(results.get(m, np.nan))
-                        else None
-                    ),
+            out: Dict[str, MetricResult] = {}
+            for m in metric_names:
+                value = float(results.get(m, np.nan))
+                out[m] = MetricResult(
+                    value=None if np.isnan(value) else value,
                     latency_ms=latency / len(metric_names),
                     confidence=0.85,  # ranking metrics are deterministic given qrels
                     margin_of_error=0.02,
                 )
-                for m in metric_names
-            }
+            return out
         except Exception as e:
             print(f"[warn] Ranx evaluation failed: {e}", file=sys.stderr)
             return {
@@ -323,6 +359,26 @@ class RankingMetrics:
 # ---------------------------------------------------------------------------
 # Ragas LLM metric runners
 # ---------------------------------------------------------------------------
+
+# metric name -> the ``ascore()`` keyword arguments it needs. Dict order is the
+# execution order and the output column order.
+_SCORER_INPUTS: Dict[str, Sequence[str]] = {
+    "context_precision": ("user_input", "reference", "retrieved_contexts"),
+    "context_recall": ("user_input", "reference", "retrieved_contexts"),
+    "context_entities_recall": ("reference", "retrieved_contexts"),
+    "noise_sensitivity": ("user_input", "response", "reference", "retrieved_contexts"),
+    "response_relevancy": ("user_input", "response"),
+    "faithfulness": ("user_input", "response", "retrieved_contexts"),
+    "answer_accuracy": ("user_input", "response", "reference"),
+    "context_relevance": ("user_input", "retrieved_contexts"),
+    "response_groundedness": ("response", "retrieved_contexts"),
+    "factual_correctness": ("response", "reference"),
+    "nonllm_string_similarity": ("response", "reference"),
+    "ragas_bleu": ("response", "reference"),
+    "ragas_chrf": ("response", "reference"),
+    "ragas_rouge": ("response", "reference"),
+}
+
 
 class RagasMetricRunner:
     """Instrumented async runner for Ragas collection metrics."""
@@ -340,8 +396,14 @@ class RagasMetricRunner:
         if not HAS_OPENAI or not HAS_RAGAS:
             raise RuntimeError("OpenAI client and RAGAS are required for LLM metrics")
 
+        if not api_key and not os.environ.get("OPENAI_API_KEY"):
+            raise RuntimeError(
+                "LLM metrics are enabled but no API key was found. Set llm.config_path "
+                "and llm.entry in evaluation.yaml to point at an entry in "
+                "configs/llm.yaml that contains api_key, or export OPENAI_API_KEY."
+            )
+
         self.model_name = model_name
-        self.enabled = enabled_metrics or {}
 
         # Prefer explicit credentials from llm.yaml over bare env lookup.
         client_kwargs: Dict[str, Any] = {}
@@ -349,15 +411,8 @@ class RagasMetricRunner:
             client_kwargs["api_key"] = api_key
         if base_url:
             client_kwargs["base_url"] = base_url
-
-        if not api_key and not os.environ.get("OPENAI_API_KEY"):
-            raise RuntimeError(
-                "No LLM API key available. Set llm.config_path / llm.entry in "
-                "evaluation.yaml (pointing at configs/llm.yaml), or export "
-                "OPENAI_API_KEY."
-            )
-
         client = AsyncOpenAI(**client_kwargs)
+
         evaluation_llm = llm_factory(
             model=model_name,
             client=client,
@@ -390,11 +445,11 @@ class RagasMetricRunner:
             "ragas_chrf": RagasCHRFScore(),
             "ragas_rouge": RagasRougeScore(),
         }
-        # Keep only enabled metrics (default True if key absent)
+        # enabled_metrics=None means "all"; a dict enables only the metrics set to True.
         self.scorers = {
-            k: v
-            for k, v in all_scorers.items()
-            if self.enabled.get(k, True)
+            name: scorer
+            for name, scorer in all_scorers.items()
+            if enabled_metrics is None or enabled_metrics.get(name, False)
         }
 
     async def safe_ascore(self, scorer, **kwargs) -> MetricResult:
@@ -409,14 +464,11 @@ class RagasMetricRunner:
                 else None
             )
             output_toks = 0
-            if hasattr(result, "reason") and isinstance(result.reason, str):
-                output_toks = count_tokens_tiktoken(result.reason, self.model_name)
-            elif hasattr(result, "explanation") and isinstance(
-                getattr(result, "explanation"), str
-            ):
-                output_toks = count_tokens_tiktoken(
-                    result.explanation, self.model_name
-                )
+            for attr in ("reason", "explanation"):
+                text = getattr(result, attr, None)
+                if isinstance(text, str):
+                    output_toks = count_tokens_tiktoken(text, self.model_name)
+                    break
             # Heuristic confidence / margin for LLM judges
             conf = 0.75 if value is not None else None
             moe = 0.08 if value is not None else None
@@ -447,77 +499,14 @@ class RagasMetricRunner:
         reference: str,
         contexts: List[str],
     ) -> Dict[str, MetricResult]:
+        values = {
+            "user_input": question,
+            "response": response,
+            "reference": reference,
+            "retrieved_contexts": contexts,
+        }
         results: Dict[str, MetricResult] = {}
-        scorers = self.scorers
-
-        async def run(name: str, **kw):
-            if name not in scorers:
-                return
-            results[name] = await self.safe_ascore(scorers[name], **kw)
-
-        await run(
-            "context_precision",
-            user_input=question,
-            reference=reference,
-            retrieved_contexts=contexts,
-        )
-        await run(
-            "context_recall",
-            user_input=question,
-            reference=reference,
-            retrieved_contexts=contexts,
-        )
-        await run(
-            "context_entities_recall",
-            reference=reference,
-            retrieved_contexts=contexts,
-        )
-        await run(
-            "noise_sensitivity",
-            user_input=question,
-            response=response,
-            reference=reference,
-            retrieved_contexts=contexts,
-        )
-        await run(
-            "response_relevancy",
-            user_input=question,
-            response=response,
-        )
-        await run(
-            "faithfulness",
-            user_input=question,
-            response=response,
-            retrieved_contexts=contexts,
-        )
-        await run(
-            "answer_accuracy",
-            user_input=question,
-            response=response,
-            reference=reference,
-        )
-        await run(
-            "context_relevance",
-            user_input=question,
-            retrieved_contexts=contexts,
-        )
-        await run(
-            "response_groundedness",
-            response=response,
-            retrieved_contexts=contexts,
-        )
-        await run(
-            "factual_correctness",
-            response=response,
-            reference=reference,
-        )
-        await run(
-            "nonllm_string_similarity",
-            response=response,
-            reference=reference,
-        )
-        await run("ragas_bleu", response=response, reference=reference)
-        await run("ragas_chrf", response=response, reference=reference)
-        await run("ragas_rouge", response=response, reference=reference)
-
+        for name, scorer in self.scorers.items():
+            kwargs = {key: values[key] for key in _SCORER_INPUTS[name]}
+            results[name] = await self.safe_ascore(scorer, **kwargs)
         return results

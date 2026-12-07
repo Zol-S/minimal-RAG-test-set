@@ -1,20 +1,17 @@
-"""Invoke an external RAG agent via HTTP (or legacy CLI entrypoint)."""
+"""Invoke an external RAG agent over HTTP."""
 
 from __future__ import annotations
 
 import json
-import os
-import re
-import shlex
-import subprocess
 import time
-from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Dict, List, Optional, Sequence
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 from .config import AgentConfig
+from .data_prep import chunk_to_text, tokenize
 
 
 @dataclass
@@ -25,17 +22,11 @@ class AgentResponse:
     contexts: List[str] = field(default_factory=list)
     # Full chunk objects when the agent returns structured chunks
     chunks: List[Dict[str, Any]] = field(default_factory=list)
-    raw_stdout: str = ""
-    raw_stderr: str = ""
     latency_ms: float = 0.0
     success: bool = True
     error: Optional[str] = None
     # Optional extra fields the agent may return (llm_calls, tokens, …)
     extra: Dict[str, Any] = field(default_factory=dict)
-
-
-def _tokenize(text: str) -> List[str]:
-    return re.findall(r"\w+", (text or "").lower())
 
 
 def _jaccard(a: Sequence[str], b: Sequence[str]) -> float:
@@ -47,32 +38,27 @@ def _jaccard(a: Sequence[str], b: Sequence[str]) -> float:
     return len(sa & sb) / len(sa | sb)
 
 
-def _chunk_text(c: Any) -> str:
-    """Extract the primary text from a chunk object or string."""
-    if isinstance(c, str):
-        return c.strip()
-    if not isinstance(c, dict):
-        return str(c).strip() if c is not None else ""
-    for key in ("text", "content", "page_content", "document", "body", "chunk"):
-        val = c.get(key)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-    return ""
+def _to_float(value: Any) -> Optional[float]:
+    """float(value), or None when missing / not numeric."""
+    try:
+        return float(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
 
 
 def process_steps(
     steps: List[Dict[str, Any]],
     *,
-    question: Optional[str] = None,
     total_latency_s: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Aggregate timing, retrieval and behavioural statistics from an agent `steps` list.
 
-    Returns a dict containing both the original core metrics and the additional
-    ones requested below.
+    Recognised step types: ``llm``, ``tool_call`` / ``tool_response`` (retrieval) and
+    ``final_answer``.
     """
-    # ---------- accumulators ----------
+    steps = steps or []
+
     llm_time_ms = 0.0
     llm_calls = 0
     retrieval_time_ms = 0.0
@@ -92,7 +78,7 @@ def process_steps(
     previous_query = None
     recovery_retry_count = 0
 
-    for step in steps or []:
+    for step in steps:
         lat = float(step.get("latency_ms") or 0.0)
         sum_all_ms += lat
         stype = step.get("type")
@@ -111,8 +97,7 @@ def process_steps(
             if step.get("result_count") is not None:
                 retrieved_chunks_count += int(step["result_count"])
             else:
-                chunks = step.get("chunks") or []
-                retrieved_chunks_count += len(chunks)
+                retrieved_chunks_count += len(step.get("chunks") or [])
 
             retrieved_chunks.append(step.get("chunks") or [])
 
@@ -126,11 +111,11 @@ def process_steps(
                 if query:
                     search_queries.append(query)
                     # simple retry detection: identical or near-identical consecutive queries
-                    if previous_query is not None:
-                        toks_prev = _tokenize(previous_query)
-                        toks_curr = _tokenize(query)
-                        if previous_query == query or _jaccard(toks_prev, toks_curr) >= 0.85:
-                            recovery_retry_count += 1
+                    if previous_query is not None and (
+                        previous_query == query
+                        or _jaccard(tokenize(previous_query), tokenize(query)) >= 0.85
+                    ):
+                        recovery_retry_count += 1
                     previous_query = query
 
         elif stype == "final_answer":
@@ -143,10 +128,6 @@ def process_steps(
     else:
         total_elapsed_s = round(sum_all_ms / 1000.0, 3)
 
-    # Plan length = number of steps before (and including) the final answer,
-    # or simply total steps if no final_answer step exists.
-    plan_length = len(steps or [])
-
     # Answer source
     if has_retrieval and retrieval_before_answer:
         answer_source = "retrieval"
@@ -156,7 +137,7 @@ def process_steps(
         answer_source = "parametric"  # no tool call observed
 
     # Search query quality signals
-    query_lengths = [len(_tokenize(q)) for q in search_queries]
+    query_lengths = [len(tokenize(q)) for q in search_queries]
     unique_queries = list(dict.fromkeys(search_queries))  # preserve order
     avg_query_len = round(sum(query_lengths) / len(query_lengths), 2) if query_lengths else 0.0
 
@@ -171,49 +152,32 @@ def process_steps(
     # Query diversity (average pairwise Jaccard distance = 1 - similarity)
     diversity = None
     if len(search_queries) >= 2:
-        sims = []
-        toks = [_tokenize(q) for q in search_queries]
-        for i in range(len(toks)):
-            for j in range(i + 1, len(toks)):
-                sims.append(_jaccard(toks[i], toks[j]))
-        avg_sim = sum(sims) / len(sims)
-        diversity = round(1.0 - avg_sim, 3)  # 0 = identical, 1 = completely different
+        toks = [tokenize(q) for q in search_queries]
+        sims = [
+            _jaccard(toks[i], toks[j])
+            for i in range(len(toks))
+            for j in range(i + 1, len(toks))
+        ]
+        diversity = round(1.0 - sum(sims) / len(sims), 3)  # 0 = identical, 1 = completely different
     elif len(search_queries) == 1:
         diversity = 0.0  # only one query → no diversity
 
-    # Chunks per retrieval (average)
     chunks_per_retrieval = (
         round(retrieved_chunks_count / retrieval_calls, 2) if retrieval_calls else 0.0
     )
 
-    # Unique chunk count (by normalised text content)
-    all_chunk_texts: List[str] = []
-    for ch_list in retrieved_chunks:
-        for c in ch_list:
-            text = _chunk_text(c)
-            if text:
-                all_chunk_texts.append(text)
-    unique_chunk_count = len(set(all_chunk_texts))
+    # Unique chunk count (by text content)
+    all_chunks = [c for chunk_list in retrieved_chunks for c in chunk_list]
+    unique_chunk_count = len({t for t in (chunk_to_text(c) for c in all_chunks) if t})
 
-    # Early exit vs multi-hop
     # early_exit: at most one retrieval call; multi_hop: two or more
-    if retrieval_calls <= 1:
-        early_exit_vs_multi_hop = "early_exit"
-    else:
-        early_exit_vs_multi_hop = "multi_hop"
+    early_exit_vs_multi_hop = "early_exit" if retrieval_calls <= 1 else "multi_hop"
 
     # Success rate of steps (fraction without an error / explicit failure flag)
-    step_total = 0
-    step_successes = 0
-    for step in steps or []:
-        step_total += 1
-        has_error = bool(step.get("error"))
-        explicit_fail = step.get("success") is False
-        if not has_error and not explicit_fail:
-            step_successes += 1
-    step_success_rate = (
-        round(step_successes / step_total, 3) if step_total else None
+    step_successes = sum(
+        1 for step in steps if not step.get("error") and step.get("success") is not False
     )
+    step_success_rate = round(step_successes / len(steps), 3) if steps else None
 
     return {
         "total_elapsed_s": total_elapsed_s,
@@ -224,10 +188,10 @@ def process_steps(
         "retrieved_chunk_count": retrieved_chunks_count,
         "chunks_per_retrieval": chunks_per_retrieval,
         "unique_chunk_count": unique_chunk_count,
-        "retrieved_chunks": sum(retrieved_chunks, []),
+        "retrieved_chunks": all_chunks,
         "tool_selection_pattern": tool_selection_pattern,
         "search_query_quality": query_quality,
-        "plan_length": plan_length,
+        "plan_length": len(steps),
         "answer_source": answer_source,
         "recovery_retry_count": recovery_retry_count,
         "query_diversity": diversity,
@@ -238,195 +202,148 @@ def process_steps(
 
 
 def _flatten_steps_metrics(metrics: Dict[str, Any]) -> Dict[str, Any]:
-    """Flatten process_steps output into CSV-friendly scalar / JSON columns."""
-    flat: Dict[str, Any] = {}
+    """Flatten process_steps output into CSV-friendly scalar / JSON columns.
 
-    # Direct scalars
-    for key in (
-        "total_elapsed_s",
-        "llm_time_s",
-        "llm_calls",
-        "retrieval_time_s",
-        "retrieval_calls",
-        "retrieved_chunk_count",
-        "chunks_per_retrieval",
-        "unique_chunk_count",
-        "plan_length",
-        "answer_source",
-        "recovery_retry_count",
-        "query_diversity",
-        "early_exit_vs_multi_hop",
-        "step_success_rate",
-        "answer",
-    ):
-        if key in metrics:
-            flat[key] = metrics[key]
-
-    # Nested query-quality scalars
-    qq = metrics.get("search_query_quality") or {}
-    if isinstance(qq, dict):
+    The step-derived ``answer`` is deliberately not exported: ``answer`` is the gold
+    answer column of the results CSV.
+    """
+    flat: Dict[str, Any] = {
+        key: metrics[key]
         for key in (
-            "n_queries",
-            "n_unique_queries",
-            "avg_query_tokens",
-            "exact_repeat_count",
-        ):
-            if key in qq:
-                flat[key] = qq[key]
-        # Keep the raw list of queries as JSON for later inspection
-        if "queries" in qq:
-            flat["search_queries"] = json.dumps(qq["queries"], ensure_ascii=False)
+            "total_elapsed_s",
+            "llm_time_s",
+            "llm_calls",
+            "retrieval_time_s",
+            "retrieval_calls",
+            "retrieved_chunk_count",
+            "chunks_per_retrieval",
+            "unique_chunk_count",
+            "plan_length",
+            "answer_source",
+            "recovery_retry_count",
+            "query_diversity",
+            "early_exit_vs_multi_hop",
+            "step_success_rate",
+        )
+        if key in metrics
+    }
 
-    # Tool-selection pattern as JSON
-    tsp = metrics.get("tool_selection_pattern")
-    if tsp is not None:
-        flat["tool_selection_pattern"] = json.dumps(tsp, ensure_ascii=False)
+    qq = metrics.get("search_query_quality") or {}
+    for key in ("n_queries", "n_unique_queries", "avg_query_tokens", "exact_repeat_count"):
+        if key in qq:
+            flat[key] = qq[key]
+    # Keep the raw list of queries as JSON for later inspection
+    if "queries" in qq:
+        flat["search_queries"] = json.dumps(qq["queries"], ensure_ascii=False)
+
+    if metrics.get("tool_selection_pattern") is not None:
+        flat["tool_selection_pattern"] = json.dumps(
+            metrics["tool_selection_pattern"], ensure_ascii=False
+        )
 
     # Full retrieved chunk texts as JSON (can be large; still useful for debugging)
-    rc = metrics.get("retrieved_chunks")
-    if rc is not None:
-        flat["retrieved_chunks"] = json.dumps(rc, ensure_ascii=False)
+    if metrics.get("retrieved_chunks") is not None:
+        flat["retrieved_chunks"] = json.dumps(metrics["retrieved_chunks"], ensure_ascii=False)
 
     return flat
 
 
 class AgentRunner:
     """
-    Call the agent defined in agent.yaml.
+    Call the agent defined in agent.yaml: POST JSON ``{question_field: question, ...}``
+    to ``url``. Expected response (example)::
 
-    Supported modes
-    ---------------
-    http  – POST JSON ``{question_field: question, ...}`` to ``url``.
-            Expected response (example)::
+        {
+          "agent": "basic",
+          "answer": "...",
+          "chunks": [
+            {"chunk_id": 7032, "title": "...", "score": 0.267, "text": "..."},
+            ...
+          ],
+          "llm_calls": 2,
+          "input_tokens": 762,
+          "output_tokens": 29,
+          "latency_s": 18.91
+        }
 
-                {
-                  "agent": "basic",
-                  "answer": "...",
-                  "chunks": [
-                    {"chunk_id": 7032, "title": "...", "score": 0.267, "text": "..."},
-                    ...
-                  ],
-                  "llm_calls": 2,
-                  "input_tokens": 762,
-                  "output_tokens": 29,
-                  "latency_s": 18.91
-                }
-
-            When the response also contains a ``steps`` list, additional
-            behavioural metrics (tool selection, query quality, recovery
-            retries, plan length, …) are computed and placed in ``extra``.
-
-    cli   – legacy subprocess entrypoint (plain text or JSON on stdout).
+    When the response also contains a ``steps`` list, additional behavioural metrics
+    (tool selection, query quality, recovery retries, plan length, …) are computed and
+    placed in ``extra``.
     """
 
     def __init__(self, config: AgentConfig):
         self.config = config
 
     def invoke(self, question: str) -> AgentResponse:
-        mode = (getattr(self.config, "mode", None) or "http").lower()
-        if mode == "http":
-            return self._invoke_http(question)
-        return self._invoke_cli(question)
-
-    # ------------------------------------------------------------------
-    # HTTP
-    # ------------------------------------------------------------------
-
-    def _invoke_http(self, question: str) -> AgentResponse:
         cfg = self.config
-        url = getattr(cfg, "url", None)
-        if not url:
+        if not cfg.url:
             return AgentResponse(
                 success=False,
                 error="agent.url is not configured in agent.yaml",
             )
+        if urlparse(cfg.url).scheme not in ("http", "https"):
+            return AgentResponse(
+                success=False,
+                error=f"agent.url must be an http(s) URL, got {cfg.url!r}",
+            )
 
-        body: Dict[str, Any] = dict(getattr(cfg, "request_body", None) or {})
-        body[getattr(cfg, "question_field", "question")] = question
-
+        body: Dict[str, Any] = dict(cfg.request_body)
+        body[cfg.question_field] = question
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
+            **cfg.headers,
         }
-        extra_headers = getattr(cfg, "headers", None) or {}
-        headers.update(extra_headers)
-
-        payload = json.dumps(body).encode("utf-8")
-        method = (getattr(cfg, "method", None) or "POST").upper()
-        req = Request(url, data=payload, headers=headers, method=method)
+        req = Request(
+            cfg.url,
+            data=json.dumps(body).encode("utf-8"),
+            headers=headers,
+            method=(cfg.method or "POST").upper(),
+        )
 
         t0 = time.perf_counter()
+
+        def failure(error: str) -> AgentResponse:
+            return AgentResponse(
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                success=False,
+                error=error,
+            )
+
         try:
             with urlopen(req, timeout=cfg.timeout_s) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
-                status = getattr(resp, "status", None) or resp.getcode()
-            latency = (time.perf_counter() - t0) * 1000.0
-
-            if status and int(status) >= 400:
-                return AgentResponse(
-                    raw_stdout=raw,
-                    latency_ms=latency,
-                    success=False,
-                    error=f"HTTP {status}: {raw[:500]}",
-                )
-
-            return self._parse_json_payload(raw, latency, question=question)
-
-        except HTTPError as exc:
-            latency = (time.perf_counter() - t0) * 1000.0
+        except HTTPError as exc:  # raised by urllib for every status >= 400
             try:
                 err_body = exc.read().decode("utf-8", errors="replace")
             except Exception:
                 err_body = str(exc)
-            return AgentResponse(
-                raw_stdout=err_body,
-                latency_ms=latency,
-                success=False,
-                error=f"HTTP {exc.code}: {err_body[:500]}",
-            )
+            return failure(f"HTTP {exc.code}: {err_body[:500]}")
         except URLError as exc:
-            latency = (time.perf_counter() - t0) * 1000.0
-            return AgentResponse(
-                latency_ms=latency,
-                success=False,
-                error=f"Connection error: {exc.reason}",
-            )
+            if isinstance(exc.reason, TimeoutError):
+                return failure(f"Agent timed out after {cfg.timeout_s}s")
+            return failure(f"Connection error: {exc.reason}")
         except TimeoutError:
-            latency = (time.perf_counter() - t0) * 1000.0
-            return AgentResponse(
-                latency_ms=latency,
-                success=False,
-                error=f"Agent timed out after {cfg.timeout_s}s",
-            )
+            return failure(f"Agent timed out after {cfg.timeout_s}s")
         except Exception as exc:
-            latency = (time.perf_counter() - t0) * 1000.0
-            return AgentResponse(
-                latency_ms=latency,
-                success=False,
-                error=str(exc),
-            )
+            return failure(str(exc))
+
+        latency = (time.perf_counter() - t0) * 1000.0
+        return self._parse_json_payload(raw, latency)
 
     # ------------------------------------------------------------------
     # Response parsing
     # ------------------------------------------------------------------
 
-    def _parse_json_payload(
-        self, raw: str, latency: float, question: Optional[str] = None
-    ) -> AgentResponse:
+    def _parse_json_payload(self, raw: str, latency: float) -> AgentResponse:
         """Parse the HTTP / JSON agent response into AgentResponse."""
         cfg = self.config
         try:
             data = json.loads(raw)
         except (json.JSONDecodeError, TypeError) as exc:
-            if getattr(cfg, "plain_text_fallback", True) and raw.strip():
-                return AgentResponse(
-                    answer=raw.strip(),
-                    raw_stdout=raw,
-                    latency_ms=latency,
-                    success=True,
-                )
+            if cfg.plain_text_fallback and raw.strip():
+                return AgentResponse(answer=raw.strip(), latency_ms=latency)
             return AgentResponse(
-                raw_stdout=raw,
                 latency_ms=latency,
                 success=False,
                 error=f"Invalid JSON from agent: {exc}",
@@ -434,192 +351,69 @@ class AgentRunner:
 
         if not isinstance(data, dict):
             return AgentResponse(
-                raw_stdout=raw,
                 latency_ms=latency,
                 success=False,
                 error="Agent JSON root is not an object",
             )
 
-        answer_key = getattr(cfg, "answer_key", "answer")
-        contexts_key = getattr(cfg, "contexts_key", "chunks")
-        contexts_key_fallback = getattr(cfg, "contexts_key_fallback", "contexts")
+        answer = str(data.get(cfg.answer_key, "") or "")
 
-        answer = str(data.get(answer_key, "") or "")
-
-        chunks_raw = data.get(contexts_key)
-        if chunks_raw is None and contexts_key_fallback:
-            chunks_raw = data.get(contexts_key_fallback)
+        chunks_raw = data.get(cfg.contexts_key)
+        if chunks_raw is None and cfg.contexts_key_fallback:
+            chunks_raw = data.get(cfg.contexts_key_fallback)
 
         contexts: List[str] = []
         chunks: List[Dict[str, Any]] = []
-
         if isinstance(chunks_raw, list):
             for c in chunks_raw:
-                if isinstance(c, str):
-                    if c.strip():
-                        contexts.append(c.strip())
-                elif isinstance(c, dict):
+                if isinstance(c, dict):
                     chunks.append(c)
-                    text = _chunk_text(c)
-                    if text:
-                        contexts.append(text)
+                text = chunk_to_text(c) if isinstance(c, (str, dict)) else ""
+                if text:
+                    contexts.append(text)
 
-        known_extra = (
-            "agent",
-            "llm_calls",
-            "input_tokens",
-            "output_tokens",
-            "latency_s",
-            "model",
-        )
-        extra = {k: data[k] for k in known_extra if k in data}
-        for k, v in data.items():
-            if k in (answer_key, contexts_key, contexts_key_fallback, "steps"):
-                continue
-            if k not in extra:
-                extra[k] = v
+        consumed = {cfg.answer_key, cfg.contexts_key, cfg.contexts_key_fallback, "steps"}
+        extra = {k: v for k, v in data.items() if k not in consumed}
 
-        if "latency_s" in data and data["latency_s"] is not None:
-            try:
-                latency = float(data["latency_s"]) * 1000.0
-            except (TypeError, ValueError):
-                pass
+        # latency_s reported by the agent replaces the wall-clock measurement
+        agent_latency_s = _to_float(data.get("latency_s"))
+        if agent_latency_s is not None:
+            latency = agent_latency_s * 1000.0
 
         # ---------- steps-derived behavioural metrics ----------
         steps = data.get("steps")
         if isinstance(steps, list) and steps:
-            total_latency_s = None
-            if "latency" in data and data["latency"] is not None:
-                try:
-                    total_latency_s = float(data["latency"])
-                except (TypeError, ValueError):
-                    pass
-            elif "latency_s" in data and data["latency_s"] is not None:
-                try:
-                    total_latency_s = float(data["latency_s"])
-                except (TypeError, ValueError):
-                    pass
-
+            total_latency_s = _to_float(data.get("latency"))
+            if total_latency_s is None:
+                total_latency_s = agent_latency_s
             try:
-                step_metrics = process_steps(
-                    steps,
-                    question=question,
-                    total_latency_s=total_latency_s,
-                )
-                flat = _flatten_steps_metrics(step_metrics)
-                # Do not overwrite already-promoted known keys unless absent
-                for k, v in flat.items():
-                    if k not in extra:
-                        extra[k] = v
+                step_metrics = process_steps(steps, total_latency_s=total_latency_s)
+            except Exception as exc:
+                # Malformed steps must not break the main response path.
+                extra["steps_error"] = f"{type(exc).__name__}: {exc}"
+            else:
+                for k, v in _flatten_steps_metrics(step_metrics).items():
+                    extra.setdefault(k, v)
 
-                # Fallback: recover contexts from steps when top-level chunks were empty
+                if not answer:
+                    answer = step_metrics.get("answer") or ""
+
+                # Recover contexts from steps when top-level chunks were empty
                 if not contexts:
-                    recovered: List[str] = []
-                    for c in step_metrics.get("retrieved_chunks") or []:
-                        text = _chunk_text(c)
-                        if text:
-                            recovered.append(text)
-                    if recovered:
-                        contexts = recovered
-                        # Also populate structured chunks when possible
-                        if not chunks:
-                            chunks = [
-                                c if isinstance(c, dict) else {"text": c}
-                                for c in (step_metrics.get("retrieved_chunks") or [])
-                                if _chunk_text(c)
-                            ]
-            except Exception:
-                # Never let metric extraction break the main response path
-                pass
+                    recovered = step_metrics.get("retrieved_chunks") or []
+                    contexts = [t for t in (chunk_to_text(c) for c in recovered) if t]
+                    if contexts and not chunks:
+                        chunks = [
+                            c if isinstance(c, dict) else {"text": c}
+                            for c in recovered
+                            if chunk_to_text(c)
+                        ]
 
         return AgentResponse(
             answer=answer,
             contexts=contexts,
             chunks=chunks,
-            raw_stdout=raw,
             latency_ms=latency,
             success=True,
             extra=extra,
         )
-
-    def _parse_output(
-        self, stdout: str, stderr: str, latency: float
-    ) -> AgentResponse:
-        """CLI path: try JSON first, then plain-text fallback."""
-        cfg = self.config
-        try:
-            data = json.loads(stdout)
-            if isinstance(data, dict):
-                result = self._parse_json_payload(stdout, latency)
-                result.raw_stderr = stderr
-                return result
-        except (json.JSONDecodeError, TypeError):
-            pass
-
-        if getattr(cfg, "plain_text_fallback", True) and stdout:
-            return AgentResponse(
-                answer=stdout,
-                raw_stdout=stdout,
-                raw_stderr=stderr,
-                latency_ms=latency,
-                success=True,
-            )
-
-        return AgentResponse(
-            raw_stdout=stdout,
-            raw_stderr=stderr,
-            latency_ms=latency,
-            success=False,
-            error="Could not parse agent output",
-        )
-
-    # ------------------------------------------------------------------
-    # CLI (legacy)
-    # ------------------------------------------------------------------
-
-    def _invoke_cli(self, question: str) -> AgentResponse:
-        cfg = self.config
-        cmd = getattr(cfg, "command", None)
-        if not cmd:
-            return AgentResponse(
-                success=False,
-                error="agent.command is not configured for CLI mode",
-            )
-
-        # Substitute {question} placeholder if present
-        if isinstance(cmd, str):
-            cmd = cmd.replace("{question}", shlex.quote(question))
-            argv = shlex.split(cmd)
-        else:
-            argv = list(cmd)
-            argv = [a.replace("{question}", question) for a in argv]
-
-        env = os.environ.copy()
-        extra_env = getattr(cfg, "env", None) or {}
-        env.update({str(k): str(v) for k, v in extra_env.items()})
-
-        t0 = time.perf_counter()
-        try:
-            proc = subprocess.run(
-                argv,
-                capture_output=True,
-                text=True,
-                timeout=cfg.timeout_s,
-                env=env,
-            )
-            latency = (time.perf_counter() - t0) * 1000.0
-            return self._parse_output(proc.stdout or "", proc.stderr or "", latency)
-        except subprocess.TimeoutExpired:
-            latency = (time.perf_counter() - t0) * 1000.0
-            return AgentResponse(
-                latency_ms=latency,
-                success=False,
-                error=f"Agent timed out after {cfg.timeout_s}s",
-            )
-        except Exception as exc:
-            latency = (time.perf_counter() - t0) * 1000.0
-            return AgentResponse(
-                latency_ms=latency,
-                success=False,
-                error=str(exc),
-            )

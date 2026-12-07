@@ -7,78 +7,93 @@ import json
 import re
 from typing import Any, Dict, List
 
-import numpy as np
 import pandas as pd
+
+# Keys under which agents commonly return the text of a retrieved chunk.
+_TEXT_KEYS = ("text", "content", "page_content", "document", "body", "chunk")
+
+
+def cell_text(value: Any) -> str:
+    """Return a string for a CSV cell, mapping NaN / None / NA to ''.
+
+    ``str(float('nan'))`` is ``'nan'``, which would otherwise be sent to the agent
+    and the metrics as if it were real text.
+    """
+    if value is None or value is pd.NA:
+        return ""
+    if isinstance(value, float) and value != value:
+        return ""
+    return str(value)
+
+
+def tokenize(text: str) -> List[str]:
+    """Lower-cased word tokens."""
+    return re.findall(r"\w+", (text or "").lower())
+
+
+def chunk_to_text(chunk: Any) -> str:
+    """Primary text of a chunk object (dict) or plain string."""
+    if isinstance(chunk, str):
+        return chunk.strip()
+    if not isinstance(chunk, dict):
+        return str(chunk).strip() if chunk is not None else ""
+    for key in _TEXT_KEYS:
+        val = chunk.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def chunk_score(chunk: Any) -> float:
+    """Retrieval score of a chunk; 0.0 when missing, None, NaN or not numeric."""
+    if not isinstance(chunk, dict):
+        return 0.0
+    try:
+        score = float(chunk.get("score"))
+    except (TypeError, ValueError):
+        return 0.0
+    return score if score == score else 0.0
 
 
 def parse_generation_chunks(raw: Any) -> List[Dict[str, Any]]:
-    """Parse the generation_chunks column (stringified list of dicts)."""
-    if raw is None or (isinstance(raw, float) and np.isnan(raw)):
-        return []
-    if isinstance(raw, list):
-        return raw
-    s = str(raw).strip()
-    if not s or s.lower() in ("nan", "none", "[]"):
-        return []
-    try:
-        return ast.literal_eval(s)
-    except (ValueError, SyntaxError):
-        try:
-            return json.loads(s.replace("'", '"'))
-        except Exception:
+    """Parse a ``generation_chunks`` cell into a list of chunk dicts.
+
+    Accepts a list, a JSON string or a Python-repr string (what ``DataFrame.to_csv``
+    writes for a list of dicts). Plain-string items become ``{"text": ...}``.
+    Unparseable input yields ``[]``.
+    """
+    if isinstance(raw, (list, tuple)):
+        items: Any = list(raw)
+    else:
+        s = cell_text(raw).strip()
+        if not s or s.lower() in ("nan", "none", "[]"):
             return []
+        items = None
+        # JSON first: a quote-swapping fallback would corrupt apostrophes in the text.
+        for loader in (json.loads, ast.literal_eval):
+            try:
+                items = loader(s)
+                break
+            except Exception:
+                continue
+        if not isinstance(items, list):
+            return []
+    return [
+        c if isinstance(c, dict) else {"text": c}
+        for c in items
+        if isinstance(c, (dict, str))
+    ]
 
 
 def extract_contexts(chunks: List[Dict[str, Any]]) -> List[str]:
-    """Return ordered list of context texts (highest score first)."""
-    if not chunks:
-        return []
-    try:
-        sorted_c = sorted(
-            chunks,
-            key=lambda c: float(c.get("score", 0.0)),
-            reverse=True,
-        )
-    except Exception:
-        sorted_c = chunks
-    return [str(c.get("text", "")).strip() for c in sorted_c if c.get("text")]
-
-
-def extract_chunks_legacy(x) -> pd.Series:
-    """Legacy helper used by the original LLM script (scores + texts)."""
-    if pd.isna(x):
-        return pd.Series([[], []])
-    chunks = ast.literal_eval(x) if isinstance(x, str) else x
-    if not isinstance(chunks, list):
-        return pd.Series([[], []])
-    scores = [chunk.get("score") for chunk in chunks if isinstance(chunk, dict)]
-    texts = [chunk.get("text") for chunk in chunks if isinstance(chunk, dict)]
-    return pd.Series([scores, texts])
-
-
-def prepare_dataframe(df: pd.DataFrame) -> pd.DataFrame:
-    """Select and normalise the columns required by the metrics."""
-    required = ["question", "generation_chunks", "generation_answer", "answer"]
-    missing = [c for c in required if c not in df.columns]
-    if missing:
-        raise ValueError(f"Input CSV is missing required columns: {missing}")
-
-    sample = df[required].copy()
-    sample[["generation_chunk_scores", "generation_chunks"]] = sample[
-        "generation_chunks"
-    ].apply(extract_chunks_legacy)
-    sample["generation_chunks"] = sample["generation_chunks"].apply(
-        lambda xs: [t for t in (xs or []) if isinstance(t, str) and t.strip()]
-    )
-    return sample
+    """Return ordered list of context texts (highest score first, stable on ties)."""
+    ordered = sorted(chunks or [], key=lambda c: -chunk_score(c))
+    return [text for text in (chunk_to_text(c) for c in ordered) if text]
 
 
 def token_overlap_ratio(a: str, b: str) -> float:
     """Simple Jaccard-like overlap on lower-cased word tokens."""
-    if not a or not b:
-        return 0.0
-    ta = set(re.findall(r"\w+", a.lower()))
-    tb = set(re.findall(r"\w+", b.lower()))
+    ta, tb = set(tokenize(a)), set(tokenize(b))
     if not ta or not tb:
         return 0.0
     return len(ta & tb) / len(ta | tb)

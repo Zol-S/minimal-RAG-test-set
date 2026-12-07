@@ -2,15 +2,44 @@
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 import yaml
 
+LEXICAL_METRIC_NAMES = ("metric_bleu", "metric_chrf", "metric_rouge_l")
+
 # Defaults used when evaluation.yaml has no metrics block (UI overrides these).
-DEFAULT_METRICS = {'context_precision': False, 'context_recall': True, 'context_entities_recall': True, 'context_relevance': True, 'faithfulness': True, 'response_groundedness': True, 'answer_accuracy': True, 'factual_correctness': True, 'noise_sensitivity': False, 'response_relevancy': True, 'nonllm_string_similarity': True, 'ragas_bleu': False, 'ragas_chrf': False, 'ragas_rouge': False, 'metric_bleu': True, 'metric_chrf': True, 'metric_rouge_l': True, 'corpus_mrr': True, 'corpus_map': True, 'corpus_ndcg@1': True, 'corpus_ndcg@3': True, 'corpus_ndcg@5': True, 'corpus_ndcg@10': True, 'corpus_map@1': True, 'corpus_map@3': True, 'corpus_map@5': True, 'corpus_map@10': True}
+DEFAULT_METRICS: Dict[str, bool] = {
+    "context_precision": False,
+    "context_recall": True,
+    "context_entities_recall": True,
+    "context_relevance": True,
+    "faithfulness": True,
+    "response_groundedness": True,
+    "answer_accuracy": True,
+    "factual_correctness": True,
+    "noise_sensitivity": False,
+    "response_relevancy": True,
+    "nonllm_string_similarity": True,
+    "ragas_bleu": False,
+    "ragas_chrf": False,
+    "ragas_rouge": False,
+    "metric_bleu": True,
+    "metric_chrf": True,
+    "metric_rouge_l": True,
+    "corpus_mrr": True,
+    "corpus_map": True,
+    "corpus_ndcg@1": True,
+    "corpus_ndcg@3": True,
+    "corpus_ndcg@5": True,
+    "corpus_ndcg@10": True,
+    "corpus_map@1": True,
+    "corpus_map@3": True,
+    "corpus_map@5": True,
+    "corpus_map@10": True,
+}
 
 
 def load_yaml(path: str | Path) -> Dict[str, Any]:
@@ -28,11 +57,10 @@ def load_llm_config(
     """
     Load one named entry from llm.yaml.
 
-    Returns a dict with at least:
-      provider, model, api_key, base_url
-
-    Also injects the API key into the process environment so libraries that
-    only read env vars (OpenAI SDK, Ragas helpers, etc.) can find it.
+    Returns a dict with provider, model, api_key and base_url. ``provider`` is the
+    LiteLLM-style model string (e.g. ``anthropic/claude-haiku-5-5``); ``model`` is the
+    bare model name for OpenAI-compatible clients. Nothing is written to the process
+    environment; callers pass ``api_key`` / ``base_url`` to the client explicitly.
     """
     if not config_path:
         return {}
@@ -42,6 +70,8 @@ def load_llm_config(
 
     with open(path, "r", encoding="utf-8") as fh:
         config = yaml.safe_load(fh) or {}
+    if not isinstance(config, dict):
+        raise ValueError(f"{config_path} must contain a mapping of named entries.")
 
     if entry not in config:
         raise KeyError(
@@ -50,67 +80,42 @@ def load_llm_config(
         )
 
     entry_cfg = config[entry] or {}
-    provider = entry_cfg.get("provider") or ""
+    provider = str(entry_cfg.get("provider") or entry_cfg.get("model") or "")
     if not provider:
-        raise ValueError(f"No 'provider' key under '{entry}' in config.")
+        raise ValueError(f"No 'provider' or 'model' key under '{entry}' in config.")
 
     api_key = entry_cfg.get("api_key") or entry_cfg.get("api-key") or ""
-    base_url = entry_cfg.get("base_url") or entry_cfg.get("base-url") or entry_cfg.get("api_base")
+    base_url = (
+        entry_cfg.get("base_url") or entry_cfg.get("base-url") or entry_cfg.get("api_base")
+    )
     model = entry_cfg.get("model")
 
     # Derive model from provider string when missing, e.g. "anthropic/claude-haiku-5-5"
-    if not model and "/" in str(provider):
-        model = str(provider).split("/", 1)[1]
     if not model:
-        model = str(provider)
-
-    # Inject credentials into the environment for SDKs that only look there.
-    # Always set OPENAI_API_KEY as well: Ragas uses the OpenAI-compatible client.
-    if api_key:
-        provider_l = str(provider).lower()
-        if "anthropic" in provider_l or "claude" in provider_l:
-            os.environ["ANTHROPIC_API_KEY"] = api_key
-        # Ragas / AsyncOpenAI always read OPENAI_API_KEY unless api_key= is passed
-        os.environ["OPENAI_API_KEY"] = api_key
-        if base_url:
-            os.environ.setdefault("OPENAI_BASE_URL", str(base_url))
+        model = provider.split("/", 1)[1] if "/" in provider else provider
 
     return {
         "provider": provider,
         "model": model,
         "api_key": api_key,
         "base_url": base_url,
-        "raw": entry_cfg,
     }
 
 
 @dataclass
 class AgentConfig:
-    """How to invoke the RAG agent (HTTP service or legacy CLI)."""
+    """How to invoke the RAG agent over HTTP."""
 
-    # Transport: "http" or "cli"
-    mode: str = "http"
-
-    # --- HTTP ---
     url: Optional[str] = "http://localhost:8000/agent"
     method: str = "POST"
     question_field: str = "question"
     request_body: Dict[str, Any] = field(default_factory=dict)
     headers: Dict[str, str] = field(default_factory=dict)
-
-    # --- Shared ---
     timeout_s: float = 120.0
     answer_key: str = "answer"
     contexts_key: str = "chunks"
     contexts_key_fallback: str = "contexts"
     plain_text_fallback: bool = True
-
-    # --- CLI (legacy; kept so UI / CLI code can still set cwd) ---
-    entrypoint: str = "python agents/dummy_agent.py"
-    extra_args: List[str] = field(default_factory=list)
-    env: Dict[str, str] = field(default_factory=dict)
-    cwd: Optional[str] = None
-    question_mode: str = "arg"
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> "AgentConfig":
@@ -122,8 +127,6 @@ class AgentConfig:
         # Drop commented-style nulls / non-string values
         headers = {str(k): str(v) for k, v in headers.items() if v is not None}
         return cls(
-            # mode and contexts_key_fallback are no longer read from yaml;
-            # dataclass defaults ("http" / "contexts") are used instead.
             url=data.get("url", cls.url),
             method=str(data.get("method", "POST")).upper(),
             question_field=data.get("question_field", "question"),
@@ -133,12 +136,19 @@ class AgentConfig:
             answer_key=data.get("answer_key", "answer"),
             contexts_key=data.get("contexts_key", "chunks"),
             plain_text_fallback=bool(data.get("plain_text_fallback", True)),
-            entrypoint=data.get("entrypoint", cls.entrypoint),
-            extra_args=list(data.get("extra_args") or []),
-            env=dict(data.get("env") or {}),
-            cwd=data.get("cwd"),
-            question_mode=data.get("question_mode", "arg"),
         )
+
+
+def _resolve_config_path(raw: str, *roots: Path) -> str:
+    """Resolve a relative config path against the first root where it exists."""
+    p = Path(raw)
+    if p.is_absolute():
+        return str(p)
+    for root in roots:
+        candidate = root / p
+        if candidate.exists():
+            return str(candidate)
+    return str(roots[0] / p)
 
 
 @dataclass
@@ -154,7 +164,7 @@ class EvaluationConfig:
     llm_config_path: Optional[str] = None
     llm_entry: str = "claude_5_5"
     embedding_model: str = "text-embedding-3-small"
-    # Resolved from llm.yaml (filled by from_yaml / apply_llm_credentials)
+    # Resolved from llm.yaml (filled by from_yaml)
     llm_api_key: Optional[str] = None
     llm_base_url: Optional[str] = None
     llm_model: Optional[str] = None
@@ -177,22 +187,11 @@ class EvaluationConfig:
         ranking = data.get("ranking") or {}
         llm = data.get("llm") or {}
         llm_path = llm.get("config_path")
-        # Resolve relative LLM config paths against base_dir (project root)
-        # or the directory of the evaluation yaml.
+        # Relative LLM config paths resolve against base_dir (project root) first,
+        # then against the directory of the evaluation yaml.
         if llm_path:
-            lp = Path(llm_path)
-            if not lp.is_absolute():
-                root = Path(base_dir) if base_dir else path.parent.parent
-                candidate = root / lp
-                if candidate.exists():
-                    llm_path = str(candidate)
-                else:
-                    # also try relative to the eval yaml directory
-                    alt = path.parent / lp
-                    if alt.exists():
-                        llm_path = str(alt)
-                    else:
-                        llm_path = str(candidate)
+            root = Path(base_dir) if base_dir else path.parent.parent
+            llm_path = _resolve_config_path(llm_path, root, path.parent)
         llm_entry = llm.get("entry", "claude_5_5")
         embedding_model = llm.get("embedding_model", "text-embedding-3-small")
 
@@ -210,7 +209,7 @@ class EvaluationConfig:
                 llm_model = resolved.get("model") or None
                 llm_provider = resolved.get("provider") or None
             except Exception as exc:
-                # Keep going; _ensure_ragas will surface a clearer error later
+                # Keep going; the runner raises a clear error if no key is available
                 print(f"[warn] Could not load LLM config '{llm_path}' entry '{llm_entry}': {exc}")
 
         return cls(
@@ -238,22 +237,19 @@ class EvaluationConfig:
         machinery when nothing in that family is selected.
         """
         self.metrics = {k: bool(v) for k, v in selected.items()}
-        lexical = {"metric_bleu", "metric_chrf", "metric_rouge_l"}
-        ranking_prefixes = ("corpus_",)
-        llm_keys = [
-            k for k in self.metrics
-            if k not in lexical and not k.startswith("corpus_")
-        ]
-        self.use_lexical = any(self.metrics.get(k) for k in lexical)
+        self.use_lexical = any(self.metrics.get(k) for k in LEXICAL_METRIC_NAMES)
         self.use_ranking = any(
-            self.metrics.get(k) for k in self.metrics if k.startswith("corpus_")
+            v for k, v in self.metrics.items() if k.startswith("corpus_")
         )
-        self.use_llm = any(self.metrics.get(k) for k in llm_keys)
+        self.use_llm = any(
+            v
+            for k, v in self.metrics.items()
+            if k not in LEXICAL_METRIC_NAMES and not k.startswith("corpus_")
+        )
 
     def is_enabled(self, name: str) -> bool:
         """Return True if the metric should be computed."""
-        # Lexical always-on aliases
-        if name in ("metric_bleu", "metric_chrf", "metric_rouge_l"):
+        if name in LEXICAL_METRIC_NAMES:
             return self.use_lexical and self.metrics.get(name, True)
         if name.startswith("corpus_"):
             return self.use_ranking and self.metrics.get(name, True)

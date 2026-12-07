@@ -2,7 +2,7 @@
 # The evaluator / Streamlit UI will call this HTTP service for every question.
 
 agent:
-  # --- HTTP settings (used when mode = http) ---
+  # --- HTTP settings ---
   # Full URL of the agent endpoint
   url: "http://localhost:8000/"
 

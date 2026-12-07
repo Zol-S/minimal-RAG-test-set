@@ -2,27 +2,39 @@
 
 from __future__ import annotations
 
+import asyncio
+import os
+import sys
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
-import numpy as np
 import pandas as pd
 
 from .agent_runner import AgentResponse, AgentRunner
-from .config import EvaluationConfig
-from .data_prep import extract_contexts, is_relevant_chunk, parse_generation_chunks
+from .config import LEXICAL_METRIC_NAMES, EvaluationConfig, load_llm_config
+from .data_prep import (
+    cell_text,
+    extract_contexts,
+    is_relevant_chunk,
+    parse_generation_chunks,
+)
 from .metrics import (
     HAS_OPENAI,
     HAS_RAGAS,
+    LEXICAL_FUNCTIONS,
     MetricResult,
-    RankingMetrics,
     RagasMetricRunner,
-    compute_bleu,
-    compute_chrf,
-    compute_rouge_l,
+    RankingMetrics,
     timed_lexical,
 )
+
+# Agent telemetry promoted to the front of the extra columns.
+_TELEMETRY_KEYS = ("agent", "llm_calls", "input_tokens", "output_tokens", "latency_s", "model")
+# Input columns copied through to the output.
+_PASSTHROUGH_COLUMNS = ("type", "source", "chapter")
+
+ProgressCallback = Callable[[int, int, "RowEvaluation", float], None]
 
 
 @dataclass
@@ -37,8 +49,11 @@ class RowEvaluation:
     agent_success: bool = True
     agent_error: Optional[str] = None
     metrics: Dict[str, MetricResult] = field(default_factory=dict)
-    row_index: int = 0
     extra: Dict[str, Any] = field(default_factory=dict)
+    # Gold context (input ``chunks`` column) used as ground truth for ranking metrics
+    gold_context: str = ""
+    # Structured retrieved chunks (dicts with chunk_id / score / text)
+    chunks: List[Dict[str, Any]] = field(default_factory=list)
 
     def to_flat_dict(self) -> Dict[str, Any]:
         d: Dict[str, Any] = {
@@ -50,7 +65,11 @@ class RowEvaluation:
             "agent_error": self.agent_error,
             "n_contexts": len(self.contexts),
         }
-        d.update(self.extra)
+        # Extras never overwrite the core columns (e.g. the gold ``answer``).
+        for k, v in self.extra.items():
+            d.setdefault(k, v)
+        if self.chunks:
+            d["generation_chunks"] = self.chunks
         for name, mr in self.metrics.items():
             d[name] = mr.value
             d[f"{name}_latency_ms"] = mr.latency_ms
@@ -63,50 +82,70 @@ class RowEvaluation:
         return d
 
 
+def _is_llm_metric(name: str) -> bool:
+    return name not in LEXICAL_METRIC_NAMES and not name.startswith("corpus_")
+
+
 class OnTheFlyEvaluator:
     """
     Loop over questions, invoke the agent, evaluate enabled metrics, and
     optionally push live progress via a callback.
+
+    After ``evaluate_dataframe`` returns, ``interrupted`` tells whether the run was
+    stopped by Ctrl+C; the returned frame then holds the rows finished so far.
     """
 
     def __init__(
         self,
-        agent: AgentRunner,
+        agent: Optional[AgentRunner],
         eval_config: EvaluationConfig,
-        progress_callback: Optional[Callable[[int, int, RowEvaluation, float], None]] = None,
+        progress_callback: Optional[ProgressCallback] = None,
     ):
         self.agent = agent
         self.cfg = eval_config
         self.progress_callback = progress_callback
+        self.interrupted = False
         self._ragas: Optional[RagasMetricRunner] = None
         self._ranking = RankingMetrics(
             k_values=eval_config.k_values,
             relevance_threshold=eval_config.relevance_threshold,
         )
 
+    # ------------------------------------------------------------------
+    # Setup
+    # ------------------------------------------------------------------
+
     def _ensure_ragas(self) -> Optional[RagasMetricRunner]:
-        if not self.cfg.use_llm:
-            return None
+        """Create the Ragas runner once. Raises if LLM metrics lack credentials."""
         if self._ragas is not None:
             return self._ragas
-        if not (HAS_RAGAS and HAS_OPENAI):
+        if not self.cfg.use_llm:
             return None
 
-        # Credentials / model from EvaluationConfig (already resolved from llm.yaml)
-        api_key = getattr(self.cfg, "llm_api_key", None)
-        base_url = getattr(self.cfg, "llm_base_url", None)
-        model = getattr(self.cfg, "llm_model", None) or "gpt-4o"
+        enabled = {k: v for k, v in self.cfg.metrics.items() if v and _is_llm_metric(k)}
+        if not enabled:
+            return None
+        if not (HAS_RAGAS and HAS_OPENAI):
+            print(
+                "[warn] LLM metrics are enabled but ragas / openai are not installed; "
+                "skipping them.",
+                file=sys.stderr,
+            )
+            return None
+
+        # Credentials / model come from EvaluationConfig (resolved from llm.yaml)
+        api_key = self.cfg.llm_api_key
+        base_url = self.cfg.llm_base_url
+        model = self.cfg.llm_model or "gpt-4o"
 
         # Fallback: load llm.yaml now if from_yaml did not resolve it
         if self.cfg.llm_config_path and not api_key:
-            from .config import load_llm_config
-
             resolved = load_llm_config(self.cfg.llm_config_path, self.cfg.llm_entry)
             api_key = resolved.get("api_key") or api_key
             base_url = resolved.get("base_url") or base_url
             model = resolved.get("model") or model
 
-        if not api_key:
+        if not api_key and not os.environ.get("OPENAI_API_KEY"):
             raise RuntimeError(
                 "LLM metrics are enabled but no API key was found. "
                 "Set llm.config_path and llm.entry in evaluation.yaml to point "
@@ -114,17 +153,6 @@ class OnTheFlyEvaluator:
                 "or export OPENAI_API_KEY."
             )
 
-        enabled = {
-            k: v
-            for k, v in self.cfg.metrics.items()
-            if k
-            not in (
-                "metric_bleu",
-                "metric_chrf",
-                "metric_rouge_l",
-            )
-            and not k.startswith("corpus_")
-        }
         self._ragas = RagasMetricRunner(
             model_name=model,
             embedding_model=self.cfg.embedding_model,
@@ -134,17 +162,16 @@ class OnTheFlyEvaluator:
         )
         return self._ragas
 
-    def evaluate_lexical(
-        self, pred: str, ref: str
-    ) -> Dict[str, MetricResult]:
-        out: Dict[str, MetricResult] = {}
-        if self.cfg.is_enabled("metric_bleu"):
-            out["metric_bleu"] = timed_lexical(compute_bleu, pred, ref)
-        if self.cfg.is_enabled("metric_chrf"):
-            out["metric_chrf"] = timed_lexical(compute_chrf, pred, ref)
-        if self.cfg.is_enabled("metric_rouge_l"):
-            out["metric_rouge_l"] = timed_lexical(compute_rouge_l, pred, ref)
-        return out
+    def evaluate_lexical(self, pred: str, ref: str) -> Dict[str, MetricResult]:
+        return {
+            name: timed_lexical(fn, pred, ref)
+            for name, fn in LEXICAL_FUNCTIONS.items()
+            if self.cfg.is_enabled(name)
+        }
+
+    # ------------------------------------------------------------------
+    # Single row
+    # ------------------------------------------------------------------
 
     async def evaluate_row_async(
         self,
@@ -152,132 +179,161 @@ class OnTheFlyEvaluator:
         reference: str = "",
         precomputed_answer: Optional[str] = None,
         precomputed_contexts: Optional[List[str]] = None,
-        row_index: int = 0,
         extra: Optional[Dict[str, Any]] = None,
+        gold_context: str = "",
+        precomputed_chunks: Optional[List[Dict[str, Any]]] = None,
     ) -> RowEvaluation:
-        """
-        Call the agent (unless answer is already provided) then score.
-        """
+        """Call the agent (unless an answer is already provided) then score."""
+        agent_extra: Dict[str, Any] = {}
         if precomputed_answer is not None:
             answer = precomputed_answer
-            contexts = precomputed_contexts or []
-            agent_lat = 0.0
-            success = True
-            error = None
-            agent_extra: Dict[str, Any] = {}
-            agent_chunks: list = []
+            contexts = list(precomputed_contexts or [])
+            chunks = list(precomputed_chunks or [])
+            agent_lat, success, error = 0.0, True, None
         else:
-            resp: AgentResponse = self.agent.invoke(question)
+            if self.agent is None:
+                raise RuntimeError("No agent configured; pass call_agent=False.")
+            # The agent client is blocking; keep the event loop responsive.
+            resp: AgentResponse = await asyncio.to_thread(self.agent.invoke, question)
             answer = resp.answer
             contexts = resp.contexts
-            agent_lat = resp.latency_ms
-            success = resp.success
-            error = resp.error
+            chunks = list(resp.chunks or [])
+            agent_lat, success, error = resp.latency_ms, resp.success, resp.error
             agent_extra = dict(resp.extra or {})
-            agent_chunks = list(getattr(resp, "chunks", None) or [])
 
+        # Order: input columns, known telemetry, remaining agent fields.
         merged_extra = dict(extra or {})
-        # Promote common agent telemetry into the row
-        for key in (
-            "agent",
-            "llm_calls",
-            "input_tokens",
-            "output_tokens",
-            "latency_s",
-            "model",
-        ):
-            if key in agent_extra and key not in merged_extra:
-                merged_extra[key] = agent_extra[key]
-        if agent_chunks:
-            merged_extra["generation_chunks"] = agent_chunks
-        # Keep any other extras under agent_* prefix if not already taken
+        for key in _TELEMETRY_KEYS:
+            if key in agent_extra:
+                merged_extra.setdefault(key, agent_extra[key])
         for k, v in agent_extra.items():
-            if k not in merged_extra:
-                merged_extra[k] = v
+            merged_extra.setdefault(k, v)
 
         row = RowEvaluation(
             question=question,
-            reference=reference or "",
+            reference=reference,
             generation_answer=answer,
             contexts=contexts,
             agent_latency_ms=agent_lat,
             agent_success=success,
             agent_error=error,
-            row_index=row_index,
             extra=merged_extra,
+            gold_context=gold_context,
+            chunks=chunks,
         )
 
-        # Lexical (always cheap)
-        row.metrics.update(self.evaluate_lexical(answer, reference or ""))
+        # A failed agent call has no answer to judge: leave its metrics empty
+        # rather than scoring "" against the reference.
+        if not success:
+            return row
 
-        # Ragas / LLM metrics
+        row.metrics.update(self.evaluate_lexical(answer, reference))
+
         ragas = self._ensure_ragas()
         if ragas is not None:
-            llm_scores = await ragas.score_row(
-                question=question,
-                response=answer,
-                reference=reference or "",
-                contexts=contexts,
+            row.metrics.update(
+                await ragas.score_row(
+                    question=question,
+                    response=answer,
+                    reference=reference,
+                    contexts=contexts,
+                )
             )
-            # Filter to enabled only (runner already filters, but double-check)
-            for name, mr in llm_scores.items():
-                if self.cfg.is_enabled(name):
-                    row.metrics[name] = mr
-
         return row
 
-    def evaluate_row_sync(
+    # ------------------------------------------------------------------
+    # Dataframe
+    # ------------------------------------------------------------------
+
+    async def _evaluate_rows(
         self,
-        question: str,
-        reference: str = "",
-        precomputed_answer: Optional[str] = None,
-        precomputed_contexts: Optional[List[str]] = None,
-        row_index: int = 0,
-        extra: Optional[Dict[str, Any]] = None,
-    ) -> RowEvaluation:
-        """Synchronous wrapper (runs lexical + agent; skips async LLM if no loop)."""
-        import asyncio
+        df: pd.DataFrame,
+        question_col: str,
+        answer_col: str,
+        call_agent: bool,
+        results: List[RowEvaluation],
+    ) -> None:
+        """Evaluate rows in order, appending to ``results`` as each one finishes."""
+        n = len(df)
+        t_start = time.perf_counter()
 
-        try:
-            loop = asyncio.get_event_loop()
-            if loop.is_running():
-                # Already inside an event loop (e.g. Streamlit) – create task
-                import concurrent.futures
+        for _, row in df.iterrows():
+            question = cell_text(row.get(question_col))
+            reference = cell_text(row.get(answer_col))
+            gold_context = cell_text(row.get("chunks"))
+            extra = {
+                k: row[k]
+                for k in _PASSTHROUGH_COLUMNS
+                if k in row.index and pd.notna(row[k])
+            }
 
-                with concurrent.futures.ThreadPoolExecutor(1) as pool:
-                    future = pool.submit(
-                        asyncio.run,
-                        self.evaluate_row_async(
-                            question,
-                            reference,
-                            precomputed_answer,
-                            precomputed_contexts,
-                            row_index,
-                            extra,
-                        ),
-                    )
-                    return future.result()
-            return loop.run_until_complete(
-                self.evaluate_row_async(
+            if call_agent:
+                ev = await self.evaluate_row_async(
                     question,
                     reference,
-                    precomputed_answer,
-                    precomputed_contexts,
-                    row_index,
-                    extra,
+                    extra=extra,
+                    gold_context=gold_context,
                 )
-            )
-        except RuntimeError:
-            return asyncio.run(
-                self.evaluate_row_async(
+            else:
+                chunks = parse_generation_chunks(row.get("generation_chunks"))
+                ev = await self.evaluate_row_async(
                     question,
                     reference,
-                    precomputed_answer,
-                    precomputed_contexts,
-                    row_index,
-                    extra,
+                    precomputed_answer=cell_text(row.get("generation_answer")),
+                    precomputed_contexts=extract_contexts(chunks),
+                    precomputed_chunks=chunks,
+                    extra=extra,
+                    gold_context=gold_context,
                 )
+
+            results.append(ev)
+            if self.progress_callback:
+                self.progress_callback(
+                    len(results), n, ev, time.perf_counter() - t_start
+                )
+
+    def _add_corpus_ranking(self, results: List[RowEvaluation]) -> None:
+        """Corpus-level ranking metrics; the same value is attached to every row."""
+        if not (self.cfg.use_ranking and results):
+            return
+        names = [
+            n for n in self._ranking.metric_names if self.cfg.is_enabled(f"corpus_{n}")
+        ]
+        if not names:
+            return
+
+        rows = []
+        for ev in results:
+            # Prefer structured chunks from the agent (real scores / ids)
+            chunks = ev.chunks or [
+                {"text": c, "score": 1.0, "chunk_id": str(i)}
+                for i, c in enumerate(ev.contexts)
+            ]
+            rows.append(
+                {
+                    "answer": ev.reference,
+                    "chunks": ev.gold_context,
+                    "generation_chunks": chunks,
+                }
             )
+        ranking = self._ranking.compute(rows, is_relevant_chunk)
+        for ev in results:
+            for name in names:
+                ev.metrics[f"corpus_{name}"] = ranking[name]
+
+    def _prepare(self, df: pd.DataFrame, call_agent: bool, limit: Optional[int]) -> pd.DataFrame:
+        if limit is not None:
+            df = df.head(limit)
+        if call_agent and self.agent is None:
+            raise RuntimeError("call_agent=True requires an agent.")
+        self.interrupted = False
+        self._ensure_ragas()  # fail fast on missing credentials
+        return df
+
+    def _finish(self, results: List[RowEvaluation]) -> pd.DataFrame:
+        self._ragas = None  # its async client is bound to the finished event loop
+        self._add_corpus_ranking(results)
+        return pd.DataFrame([r.to_flat_dict() for r in results])
 
     def evaluate_dataframe(
         self,
@@ -290,92 +346,35 @@ class OnTheFlyEvaluator:
         """
         Evaluate every row. If call_agent=True the agent is invoked per row;
         otherwise existing generation_answer / generation_chunks columns are used.
+
+        Ctrl+C stops the run cleanly: ``self.interrupted`` is set and the rows finished
+        so far are returned. Must not be called from a running event loop; use
+        ``evaluate_dataframe_async`` there.
         """
-        if limit is not None:
-            df = df.head(limit).copy()
-        n = len(df)
+        df = self._prepare(df, call_agent, limit)
         results: List[RowEvaluation] = []
-        t_start = time.perf_counter()
-
-        for i, row in df.iterrows():
-            q = str(row.get(question_col) or "")
-            ref = str(row.get(answer_col) or "")
-            extra = {
-                k: row[k]
-                for k in ("type", "source", "chapter")
-                if k in row and pd.notna(row[k])
-            }
-
-            if call_agent:
-                ev = self.evaluate_row_sync(
-                    question=q,
-                    reference=ref,
-                    row_index=int(i) if isinstance(i, (int, np.integer)) else 0,
-                    extra=extra,
-                )
-            else:
-                gen_ans = str(row.get("generation_answer") or "")
-                chunks = parse_generation_chunks(row.get("generation_chunks"))
-                contexts = extract_contexts(chunks)
-                # Also accept plain list of strings
-                if not contexts and isinstance(row.get("generation_chunks"), list):
-                    contexts = [
-                        str(c) for c in row["generation_chunks"] if c
-                    ]
-                ev = self.evaluate_row_sync(
-                    question=q,
-                    reference=ref,
-                    precomputed_answer=gen_ans,
-                    precomputed_contexts=contexts,
-                    row_index=int(i) if isinstance(i, (int, np.integer)) else 0,
-                    extra=extra,
-                )
-
-            results.append(ev)
-            elapsed = time.perf_counter() - t_start
-            if self.progress_callback:
-                self.progress_callback(len(results), n, ev, elapsed)
-
-        # Corpus ranking (once, after all rows)
-        if self.cfg.use_ranking and any(
-            self.cfg.is_enabled(f"corpus_{m}")
-            for m in (
-                "mrr",
-                "map",
-                "ndcg@1",
-                "ndcg@3",
-                "ndcg@5",
-                "ndcg@10",
-                "map@1",
-                "map@3",
-                "map@5",
-                "map@10",
+        try:
+            asyncio.run(
+                self._evaluate_rows(df, question_col, answer_col, call_agent, results)
             )
-        ):
-            rows_as_dicts = []
-            for ev in results:
-                # Prefer structured chunks from the agent (with real scores / ids)
-                structured = ev.extra.get("generation_chunks") if ev.extra else None
-                if structured and isinstance(structured, list):
-                    gen_chunks = structured
-                else:
-                    gen_chunks = [
-                        {"text": c, "score": 1.0, "chunk_id": str(i)}
-                        for i, c in enumerate(ev.contexts)
-                    ]
-                rows_as_dicts.append(
-                    {
-                        "answer": ev.reference,
-                        "chunks": " ".join(ev.contexts),
-                        "generation_chunks": gen_chunks,
-                    }
-                )
-            ranking = self._ranking.compute(rows_as_dicts, is_relevant_chunk)
-            for ev in results:
-                for name, mr in ranking.items():
-                    key = f"corpus_{name}"
-                    if self.cfg.is_enabled(key) or self.cfg.is_enabled(name):
-                        ev.metrics[key] = mr
+        except KeyboardInterrupt:
+            self.interrupted = True
+            print(
+                f"[warn] Interrupted after {len(results)} of {len(df)} rows.",
+                file=sys.stderr,
+            )
+        return self._finish(results)
 
-        flat = [r.to_flat_dict() for r in results]
-        return pd.DataFrame(flat)
+    async def evaluate_dataframe_async(
+        self,
+        df: pd.DataFrame,
+        question_col: str = "question",
+        answer_col: str = "answer",
+        call_agent: bool = True,
+        limit: Optional[int] = None,
+    ) -> pd.DataFrame:
+        """Async variant for callers that already run an event loop (e.g. notebooks)."""
+        df = self._prepare(df, call_agent, limit)
+        results: List[RowEvaluation] = []
+        await self._evaluate_rows(df, question_col, answer_col, call_agent, results)
+        return self._finish(results)
