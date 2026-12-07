@@ -168,6 +168,49 @@ def process_steps(
     elif len(search_queries) == 1:
         diversity = 0.0  # only one query → no diversity
 
+    # Chunks per retrieval (average)
+    chunks_per_retrieval = (
+        round(retrieved_chunks_count / retrieval_calls, 2) if retrieval_calls else 0.0
+    )
+
+    # Unique chunk count (by normalised text content)
+    all_chunk_texts: List[str] = []
+    for ch_list in retrieved_chunks:
+        for c in ch_list:
+            if isinstance(c, dict):
+                text = (
+                    c.get("text")
+                    or c.get("content")
+                    or c.get("page_content")
+                    or str(c)
+                )
+            else:
+                text = str(c)
+            text = (text or "").strip()
+            if text:
+                all_chunk_texts.append(text)
+    unique_chunk_count = len(set(all_chunk_texts))
+
+    # Early exit vs multi-hop
+    # early_exit: at most one retrieval call; multi_hop: two or more
+    if retrieval_calls <= 1:
+        early_exit_vs_multi_hop = "early_exit"
+    else:
+        early_exit_vs_multi_hop = "multi_hop"
+
+    # Success rate of steps (fraction without an error / explicit failure flag)
+    step_total = 0
+    step_successes = 0
+    for step in steps or []:
+        step_total += 1
+        has_error = bool(step.get("error"))
+        explicit_fail = step.get("success") is False
+        if not has_error and not explicit_fail:
+            step_successes += 1
+    step_success_rate = (
+        round(step_successes / step_total, 3) if step_total else None
+    )
+
     return {
         "total_elapsed_s": total_elapsed_s,
         "llm_time_s": round(llm_time_ms / 1000.0, 3),
@@ -175,6 +218,8 @@ def process_steps(
         "retrieval_time_s": round(retrieval_time_ms / 1000.0, 3),
         "retrieval_calls": retrieval_calls,
         "retrieved_chunk_count": retrieved_chunks_count,
+        "chunks_per_retrieval": chunks_per_retrieval,
+        "unique_chunk_count": unique_chunk_count,
         "retrieved_chunks": sum(retrieved_chunks, []),
         "tool_selection_pattern": tool_selection_pattern,
         "search_query_quality": query_quality,
@@ -182,6 +227,8 @@ def process_steps(
         "answer_source": answer_source,
         "recovery_retry_count": recovery_retry_count,
         "query_diversity": diversity,
+        "early_exit_vs_multi_hop": early_exit_vs_multi_hop,
+        "step_success_rate": step_success_rate,
         "answer": final_answer_text,
     }
 
@@ -198,10 +245,14 @@ def _flatten_steps_metrics(metrics: Dict[str, Any]) -> Dict[str, Any]:
         "retrieval_time_s",
         "retrieval_calls",
         "retrieved_chunk_count",
+        "chunks_per_retrieval",
+        "unique_chunk_count",
         "plan_length",
         "answer_source",
         "recovery_retry_count",
         "query_diversity",
+        "early_exit_vs_multi_hop",
+        "step_success_rate",
         "answer",
     ):
         if key in metrics:
