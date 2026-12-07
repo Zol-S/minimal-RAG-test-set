@@ -47,6 +47,19 @@ def _jaccard(a: Sequence[str], b: Sequence[str]) -> float:
     return len(sa & sb) / len(sa | sb)
 
 
+def _chunk_text(c: Any) -> str:
+    """Extract the primary text from a chunk object or string."""
+    if isinstance(c, str):
+        return c.strip()
+    if not isinstance(c, dict):
+        return str(c).strip() if c is not None else ""
+    for key in ("text", "content", "page_content", "document", "body", "chunk"):
+        val = c.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
 def process_steps(
     steps: List[Dict[str, Any]],
     *,
@@ -69,7 +82,7 @@ def process_steps(
 
     tool_selection_pattern: List[Dict[str, Any]] = []
     search_queries: List[str] = []
-    retrieved_chunks: List[str] = []
+    retrieved_chunks: List[Any] = []
     final_answer_text = ""
     has_retrieval = False
     retrieval_before_answer = False
@@ -177,16 +190,7 @@ def process_steps(
     all_chunk_texts: List[str] = []
     for ch_list in retrieved_chunks:
         for c in ch_list:
-            if isinstance(c, dict):
-                text = (
-                    c.get("text")
-                    or c.get("content")
-                    or c.get("page_content")
-                    or str(c)
-                )
-            else:
-                text = str(c)
-            text = (text or "").strip()
+            text = _chunk_text(c)
             if text:
                 all_chunk_texts.append(text)
     unique_chunk_count = len(set(all_chunk_texts))
@@ -456,9 +460,9 @@ class AgentRunner:
                         contexts.append(c.strip())
                 elif isinstance(c, dict):
                     chunks.append(c)
-                    text = c.get("text") or c.get("content") or c.get("page_content")
+                    text = _chunk_text(c)
                     if text:
-                        contexts.append(str(text).strip())
+                        contexts.append(text)
 
         known_extra = (
             "agent",
@@ -507,6 +511,23 @@ class AgentRunner:
                 for k, v in flat.items():
                     if k not in extra:
                         extra[k] = v
+
+                # Fallback: recover contexts from steps when top-level chunks were empty
+                if not contexts:
+                    recovered: List[str] = []
+                    for c in step_metrics.get("retrieved_chunks") or []:
+                        text = _chunk_text(c)
+                        if text:
+                            recovered.append(text)
+                    if recovered:
+                        contexts = recovered
+                        # Also populate structured chunks when possible
+                        if not chunks:
+                            chunks = [
+                                c if isinstance(c, dict) else {"text": c}
+                                for c in (step_metrics.get("retrieved_chunks") or [])
+                                if _chunk_text(c)
+                            ]
             except Exception:
                 # Never let metric extraction break the main response path
                 pass
