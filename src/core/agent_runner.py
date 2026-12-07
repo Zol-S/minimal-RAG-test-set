@@ -56,19 +56,20 @@ def process_steps(
     """
     Aggregate timing, retrieval and behavioural statistics from an agent `steps` list.
 
-    Returns a dict containing both core timing metrics and the additional
-    behavioural signals (tool selection, query quality, recovery retries, etc.).
+    Returns a dict containing both the original core metrics and the additional
+    ones requested below.
     """
     # ---------- accumulators ----------
     llm_time_ms = 0.0
     llm_calls = 0
     retrieval_time_ms = 0.0
     retrieval_calls = 0
-    chunks_retrieved = 0
+    retrieved_chunks_count = 0
     sum_all_ms = 0.0
 
     tool_selection_pattern: List[Dict[str, Any]] = []
     search_queries: List[str] = []
+    retrieved_chunks: List[str] = []
     final_answer_text = ""
     has_retrieval = False
     retrieval_before_answer = False
@@ -95,10 +96,12 @@ def process_steps(
                 retrieval_before_answer = True
 
             if step.get("result_count") is not None:
-                chunks_retrieved += int(step["result_count"])
+                retrieved_chunks_count += int(step["result_count"])
             else:
                 chunks = step.get("chunks") or []
-                chunks_retrieved += len(chunks)
+                retrieved_chunks_count += len(chunks)
+
+            retrieved_chunks.append(step.get("chunks") or [])
 
             # Tool selection pattern (only for actual tool_call steps)
             if stype == "tool_call":
@@ -142,30 +145,13 @@ def process_steps(
     # Search query quality signals
     query_lengths = [len(_tokenize(q)) for q in search_queries]
     unique_queries = list(dict.fromkeys(search_queries))  # preserve order
-    avg_query_len = (
-        round(sum(query_lengths) / len(query_lengths), 2) if query_lengths else 0.0
-    )
-
-    # Coverage of question entities (simple token overlap)
-    question_coverage = None
-    if question and search_queries:
-        q_tokens = set(_tokenize(question))
-        # ignore very short tokens
-        q_tokens = {t for t in q_tokens if len(t) > 2}
-        if q_tokens:
-            covered = set()
-            for q in search_queries:
-                covered |= set(_tokenize(q)) & q_tokens
-            question_coverage = round(len(covered) / len(q_tokens), 3)
+    avg_query_len = round(sum(query_lengths) / len(query_lengths), 2) if query_lengths else 0.0
 
     query_quality = {
         "n_queries": len(search_queries),
         "n_unique_queries": len(unique_queries),
         "avg_query_tokens": avg_query_len,
-        "min_query_tokens": min(query_lengths) if query_lengths else 0,
-        "max_query_tokens": max(query_lengths) if query_lengths else 0,
         "exact_repeat_count": len(search_queries) - len(unique_queries),
-        "question_entity_coverage": question_coverage,
         "queries": search_queries,
     }
 
@@ -183,25 +169,20 @@ def process_steps(
         diversity = 0.0  # only one query → no diversity
 
     return {
-        # core timing / volume
         "total_elapsed_s": total_elapsed_s,
         "llm_time_s": round(llm_time_ms / 1000.0, 3),
         "llm_calls": llm_calls,
         "retrieval_time_s": round(retrieval_time_ms / 1000.0, 3),
         "retrieval_calls": retrieval_calls,
-        "chunks_retrieved": chunks_retrieved,
-        "avg_chunks_per_retrieval": (
-            round(chunks_retrieved / retrieval_calls, 2) if retrieval_calls else 0.0
-        ),
-
-        # behavioural metrics
+        "retrieved_chunk_count": retrieved_chunks_count,
+        "retrieved_chunks": sum(retrieved_chunks, []),
         "tool_selection_pattern": tool_selection_pattern,
         "search_query_quality": query_quality,
         "plan_length": plan_length,
         "answer_source": answer_source,
         "recovery_retry_count": recovery_retry_count,
         "query_diversity": diversity,
-        "final_answer": final_answer_text,
+        "answer": final_answer_text,
     }
 
 
@@ -216,13 +197,12 @@ def _flatten_steps_metrics(metrics: Dict[str, Any]) -> Dict[str, Any]:
         "llm_calls",
         "retrieval_time_s",
         "retrieval_calls",
-        "chunks_retrieved",
-        "avg_chunks_per_retrieval",
+        "retrieved_chunk_count",
         "plan_length",
         "answer_source",
         "recovery_retry_count",
         "query_diversity",
-        "final_answer",
+        "answer",
     ):
         if key in metrics:
             flat[key] = metrics[key]
@@ -234,10 +214,7 @@ def _flatten_steps_metrics(metrics: Dict[str, Any]) -> Dict[str, Any]:
             "n_queries",
             "n_unique_queries",
             "avg_query_tokens",
-            "min_query_tokens",
-            "max_query_tokens",
             "exact_repeat_count",
-            "question_entity_coverage",
         ):
             if key in qq:
                 flat[key] = qq[key]
@@ -249,6 +226,11 @@ def _flatten_steps_metrics(metrics: Dict[str, Any]) -> Dict[str, Any]:
     tsp = metrics.get("tool_selection_pattern")
     if tsp is not None:
         flat["tool_selection_pattern"] = json.dumps(tsp, ensure_ascii=False)
+
+    # Full retrieved chunk texts as JSON (can be large; still useful for debugging)
+    rc = metrics.get("retrieved_chunks")
+    if rc is not None:
+        flat["retrieved_chunks"] = json.dumps(rc, ensure_ascii=False)
 
     return flat
 
