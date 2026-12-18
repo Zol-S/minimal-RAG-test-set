@@ -17,17 +17,17 @@ from core.data_prep import cell_text
 from core.evaluator import OnTheFlyEvaluator, RowEvaluation
 from core.question_generator import QuestionGenerator
 from core.results_io import resolve_output_path, write_csv_atomic
-from ui.chunk_evaluator.charts import (
+from ui.evaluator.charts import (
     render_latency_charts,
     render_moe_cards,
     render_type_metric_chart,
 )
-from ui.chunk_evaluator.constants import (
+from ui.evaluator.constants import (
     FAILURE_MODES,
     METRIC_CATALOG,
     PER_QUESTION_RANKING,
 )
-from ui.chunk_evaluator.helpers import (
+from ui.evaluator.helpers import (
     all_metrics_meet_moe,
     format_eta,
     render_stage_pipe,
@@ -35,8 +35,8 @@ from ui.chunk_evaluator.helpers import (
     score_per_question_ranking,
     validate_chunks_csv,
 )
-from ui.chunk_evaluator.paths import PROJECT_ROOT
-from ui.chunk_evaluator.post_run import render_post_run_tabs
+from ui.evaluator.paths import PROJECT_ROOT
+from ui.evaluator.post_run import render_post_run_tabs
 
 
 # ---------------------------------------------------------------------------

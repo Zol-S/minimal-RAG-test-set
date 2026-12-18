@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 
-from ui.chunk_evaluator.paths import PROJECT_ROOT
+from ui.evaluator.paths import PROJECT_ROOT
 
 
 # ---------------------------------------------------------------------------

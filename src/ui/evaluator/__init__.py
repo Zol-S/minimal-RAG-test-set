@@ -1,6 +1,6 @@
 """On-the-fly chunk evaluator (Streamlit page split into modules).
 
-Entry point: ``src/ui/on_the_fly_chunk_evaluator.py``.
+Entry point: ``src/ui/on_the_fly_evaluator.py``.
 
 Modules:
     paths      project paths + ``sys.path`` bootstrap (imported first)
@@ -12,4 +12,4 @@ Modules:
     screens    screen_1 (setup), screen_2 (metrics + stop rule), screen_3 (live run)
 """
 
-from ui.chunk_evaluator import paths as _paths  # noqa: F401  (must run first)
+from ui.evaluator import paths as _paths  # noqa: F401  (must run first)

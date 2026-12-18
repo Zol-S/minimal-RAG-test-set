@@ -6,7 +6,7 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-from ui.chunk_evaluator.constants import PER_QUESTION_RANKING
+from ui.evaluator.constants import PER_QUESTION_RANKING
 from ui.common import (
     END_TO_END_METRICS,
     GENERATION_METRICS,

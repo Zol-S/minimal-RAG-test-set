@@ -23,7 +23,7 @@ from generate_qa_set import (
     sample_random,
     sample_stratified,
 )
-from ui.chunk_evaluator.constants import (
+from ui.evaluator.constants import (
     ICONS,
     PER_QUESTION_RANKING,
     REQUIRED_COLUMNS,

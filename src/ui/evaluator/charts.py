@@ -10,7 +10,7 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
-from ui.chunk_evaluator.constants import PER_QUESTION_RANKING
+from ui.evaluator.constants import PER_QUESTION_RANKING
 from ui.common import (
     END_TO_END_METRICS,
     GENERATION_METRICS,
