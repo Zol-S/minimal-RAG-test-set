@@ -51,7 +51,7 @@ def screen_1(cli: argparse.Namespace) -> None:
 
     chunks_path = st.text_input(
         "Input chunks CSV",
-        value=cli.chunks or st.session_state.get("chunks_path", ""),
+        value=cli.input_csv or st.session_state.get("chunks_path", ""),
         help="CSV must contain columns: source, chunks, chapter",
     )
     agent_cfg_path = st.text_input("Agent config", value=cli.agent_config)

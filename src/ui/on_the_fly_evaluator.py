@@ -13,9 +13,9 @@ page:
 
 Usage (from project root)::
 
-  streamlit run src/ui/on_the_fly_chunk_evaluator.py
-  streamlit run src/ui/on_the_fly_chunk_evaluator.py -- \\
-      --chunks path/to/chunks.csv \\
+  streamlit run src/ui/on_the_fly_evaluator.py
+  streamlit run src/ui/on_the_fly_evaluator.py -- \\
+      --input-csv path/to/chunks.csv \\
       --agent-config configs/agent.yaml \\
       --eval-config configs/evaluation.yaml \\
       --output-dir ./output
@@ -34,14 +34,14 @@ if str(_SRC_ROOT) not in sys.path:
 
 import streamlit as st  # noqa: E402
 
-from ui.chunk_evaluator.cli import parse_cli_args  # noqa: E402
-from ui.chunk_evaluator.screens import screen_1, screen_2, screen_3  # noqa: E402
+from ui.evaluator.cli import parse_cli_args  # noqa: E402
+from ui.evaluator.screens import screen_1, screen_2, screen_3  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Page config
 # ---------------------------------------------------------------------------
 st.set_page_config(
-    page_title="On-the-Fly Chunk Evaluator",
+    page_title="On-the-Fly Evaluator",
     page_icon="🧪",
     layout="wide",
     initial_sidebar_state="expanded",

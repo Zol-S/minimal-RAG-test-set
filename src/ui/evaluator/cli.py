@@ -12,7 +12,7 @@ from ui.chunk_evaluator.paths import PROJECT_ROOT
 # ---------------------------------------------------------------------------
 def parse_cli_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("--chunks", type=str, default="")
+    parser.add_argument("--input-csv", type=str, default="")
     parser.add_argument(
         "--agent-config",
         type=str,
