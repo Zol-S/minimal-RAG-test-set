@@ -1,0 +1,228 @@
+
+# ---------------------------------------------------------------------------
+# Screen 3 — live evaluation
+# ---------------------------------------------------------------------------
+def screen_3() -> None:
+    st.markdown('<div class="main-header">🧪 On-the-Fly Chunk Evaluator</div>', unsafe_allow_html=True)
+    st.markdown(
+        '<div class="sub-header">Screen 3 · Live evaluation</div>',
+        unsafe_allow_html=True,
+    )
+
+    if st.session_state.get("is_running"):
+        st.warning("Evaluation already in progress.")
+        return
+
+    chunks_df: pd.DataFrame = st.session_state.get("chunks_df")
+    if chunks_df is None or chunks_df.empty:
+        st.error("No chunks loaded. Go back to Screen 1.")
+        return
+
+    selected = st.session_state.get("selected_metrics") or []
+    n_target = int(st.session_state.get("n_cases", 20))
+    use_moe_stop = bool(st.session_state.get("use_moe_stop", False))
+    confidence = float(st.session_state.get("moe_confidence", 0.95))
+    target_moe = float(st.session_state.get("target_moe", 0.05))
+    agent_cfg_path = st.session_state["agent_cfg_path"]
+    eval_cfg_path = st.session_state["eval_cfg_path"]
+    out_dir = st.session_state.get("out_dir") or str(PROJECT_ROOT / "output")
+    chunks_path = Path(st.session_state["chunks_path"])
+
+    try:
+        agent_cfg = AgentConfig.from_yaml(agent_cfg_path)
+        eval_cfg = EvaluationConfig.from_yaml(eval_cfg_path, base_dir=PROJECT_ROOT)
+    except Exception as exc:
+        st.error(f"Config error: {exc}")
+        return
+
+    metric_selection = {k: (k in selected) for k, *_ in METRIC_CATALOG}
+    eval_selection = {
+        k: v for k, v in metric_selection.items() if k not in PER_QUESTION_RANKING
+    }
+    eval_cfg.apply_metric_selection(eval_selection)
+    per_q_ranking_enabled = [k for k in PER_QUESTION_RANKING if metric_selection.get(k)]
+
+    llm_model = eval_cfg.llm_provider or eval_cfg.llm_model or "gpt-4o"
+    llm_api_key = eval_cfg.llm_api_key
+    llm_base = eval_cfg.llm_base_url
+    if eval_cfg.llm_config_path and not llm_api_key:
+        try:
+            resolved = load_llm_config(eval_cfg.llm_config_path, eval_cfg.llm_entry)
+            llm_api_key = resolved.get("api_key") or llm_api_key
+            llm_base = resolved.get("base_url") or llm_base
+            llm_model = resolved.get("provider") or resolved.get("model") or llm_model
+        except Exception:
+            pass
+
+    generator = QuestionGenerator(
+        model=llm_model,
+        api_key=llm_api_key,
+        api_base=llm_base,
+    )
+    agent = AgentRunner(agent_cfg)
+    evaluator = OnTheFlyEvaluator(agent=agent, eval_config=eval_cfg)
+
+    try:
+        out_path = resolve_output_path(chunks_path, Path(out_dir), as_dir=True)
+        out_path = out_path.with_name(chunks_path.stem + "_on_the_fly_evaluated.csv")
+    except ValueError as exc:
+        st.error(str(exc))
+        return
+
+    st.caption(f"Output → `{out_path}` · stop: {'MoE ≤ ' + str(target_moe) if use_moe_stop else str(n_target) + ' cases'}")
+
+    progress_bar = st.progress(0.0, text="Starting…")
+    stage_ph = st.empty()
+    status = st.empty()
+    moe_ph = st.empty()
+    latency_ph = st.empty()
+    type_ph = st.empty()
+
+    results: List[Dict[str, Any]] = []
+    mode_cycle = list(FAILURE_MODES)
+    mode_idx = 0
+    t_start = time.perf_counter()
+    st.session_state["is_running"] = True
+
+    try:
+        for i in range(n_target):
+            mode = mode_cycle[mode_idx % len(mode_cycle)]
+            mode_idx += 1
+
+            render_stage_pipe(stage_ph, 0)
+            sample = sample_one_for_mode(chunks_df, mode)
+            if sample is None:
+                status.warning(f"Could not sample for mode {mode}; skipping.")
+                continue
+            sample_df = pd.DataFrame([sample])
+            try:
+                qa_df = generator.generate(sample_df)
+            except Exception as exc:
+                status.warning(f"Question generation failed ({mode}): {exc}")
+                continue
+            if qa_df.empty:
+                status.warning(f"Empty generation for mode {mode}; skipping.")
+                continue
+            q_row = qa_df.iloc[0]
+            question = cell_text(q_row.get("question"))
+            answer = cell_text(q_row.get("answer"))
+            gold_chunks = q_row.get("chunks")
+            if isinstance(gold_chunks, list):
+                gold_context = " | ".join(str(c) for c in gold_chunks)
+            else:
+                gold_context = cell_text(gold_chunks)
+
+            render_stage_pipe(stage_ph, 1)
+            try:
+                ev: RowEvaluation = asyncio.run(
+                    evaluator.evaluate_row_async(
+                        question=question,
+                        reference=answer,
+                        extra={
+                            "type": mode,
+                            "source": sample.get("source"),
+                            "chapter": sample.get("chapter"),
+                        },
+                        gold_context=gold_context,
+                    )
+                )
+            except Exception as exc:
+                status.error(f"Evaluation failed: {exc}")
+                continue
+
+            render_stage_pipe(stage_ph, 2)
+            if per_q_ranking_enabled and ev.agent_success:
+                ranking = score_per_question_ranking(
+                    gold_context=gold_context,
+                    gold_answer=answer,
+                    retrieved_chunks=ev.chunks
+                    or [{"text": c, "score": 1.0, "chunk_id": str(i)} for i, c in enumerate(ev.contexts)],
+                    k_values=eval_cfg.k_values,
+                    relevance_threshold=eval_cfg.relevance_threshold,
+                )
+                for name in per_q_ranking_enabled:
+                    if name in ranking:
+                        ev.metrics[name] = ranking[name]
+
+            flat = ev.to_flat_dict()
+            flat["type"] = mode
+            results.append(flat)
+
+            done = len(results)
+            elapsed = time.perf_counter() - t_start
+            rate = done / elapsed if elapsed > 0 else 0
+            remaining = (n_target - done) / rate if rate > 0 and not use_moe_stop else 0
+            pct = min(1.0, done / n_target) if n_target else 0.0
+            progress_bar.progress(
+                pct,
+                text=(
+                    f"{done}/{n_target} ({pct * 100:.1f}%) · "
+                    f"elapsed {format_eta(elapsed)} · ETA {format_eta(remaining)}"
+                ),
+            )
+            status.info(
+                f"**Last ({mode}):** {question[:100]}{'…' if len(question) > 100 else ''}\n\n"
+                f"Agent: {'✅' if ev.agent_success else '❌'} · "
+                f"Latency: {ev.agent_latency_ms:.0f} ms · Contexts: {len(ev.contexts)}"
+            )
+
+            live_df = pd.DataFrame(results)
+            st.session_state["live_results"] = live_df
+            with moe_ph.container():
+                render_moe_cards(done, confidence, target_moe)
+            with latency_ph.container():
+                render_latency_charts(live_df, key_prefix=f"live_{done}")
+            with type_ph.container():
+                render_type_metric_chart(live_df, key_prefix=f"live_type_{done}")
+
+            write_csv_atomic(live_df, out_path)
+
+            if use_moe_stop and all_metrics_meet_moe(
+                results, selected, confidence, target_moe
+            ):
+                status.success(
+                    f"Target MoE {target_moe} reached after {done} questions "
+                    f"(confidence {confidence * 100:.0f}%)."
+                )
+                break
+
+        progress_bar.progress(1.0, text=f"Done — {len(results)} question(s)")
+        render_stage_pipe(stage_ph, 3)
+    finally:
+        st.session_state["is_running"] = False
+
+    if results:
+        final_df = pd.DataFrame(results)
+        st.session_state["live_results"] = final_df
+        write_csv_atomic(final_df, out_path)
+        st.success(f"Wrote {len(final_df)} rows → `{out_path}`")
+        render_post_run_tabs(final_df)
+
+    if st.button("← Back to configuration"):
+        st.session_state["screen"] = 2
+        st.rerun()
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+def main() -> None:
+    cli = parse_cli_args()
+    if "screen" not in st.session_state:
+        st.session_state["screen"] = 1
+    if "is_running" not in st.session_state:
+        st.session_state["is_running"] = False
+    if "agent_ok" not in st.session_state:
+        st.session_state["agent_ok"] = False
+
+    screen = st.session_state["screen"]
+    if screen == 1:
+        screen_1(cli)
+    elif screen == 2:
+        screen_2()
+    else:
+        screen_3()
+
+
+if __name__ == "__main__":
+    main()
