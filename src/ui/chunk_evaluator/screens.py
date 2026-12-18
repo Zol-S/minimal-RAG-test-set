@@ -1,3 +1,200 @@
+"""The three Streamlit screens: setup, metric selection, live evaluation."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import time
+from pathlib import Path
+from typing import Any, Dict, List
+
+import pandas as pd
+import streamlit as st
+
+from core.agent_runner import AgentRunner
+from core.config import AgentConfig, EvaluationConfig, load_llm_config
+from core.data_prep import cell_text
+from core.evaluator import OnTheFlyEvaluator, RowEvaluation
+from core.question_generator import QuestionGenerator
+from core.results_io import resolve_output_path, write_csv_atomic
+from ui.chunk_evaluator.charts import (
+    render_latency_charts,
+    render_moe_cards,
+    render_type_metric_chart,
+)
+from ui.chunk_evaluator.constants import (
+    FAILURE_MODES,
+    METRIC_CATALOG,
+    PER_QUESTION_RANKING,
+)
+from ui.chunk_evaluator.helpers import (
+    all_metrics_meet_moe,
+    format_eta,
+    render_stage_pipe,
+    sample_one_for_mode,
+    score_per_question_ranking,
+    validate_chunks_csv,
+)
+from ui.chunk_evaluator.paths import PROJECT_ROOT
+from ui.chunk_evaluator.post_run import render_post_run_tabs
+
+
+# ---------------------------------------------------------------------------
+# Screen 1 — validate CSV + test agent
+# ---------------------------------------------------------------------------
+def screen_1(cli: argparse.Namespace) -> None:
+    st.markdown('<div class="main-header">🧪 On-the-Fly Chunk Evaluator</div>', unsafe_allow_html=True)
+    st.markdown(
+        '<div class="sub-header">Screen 1 · Validate input CSV and probe the agent</div>',
+        unsafe_allow_html=True,
+    )
+
+    chunks_path = st.text_input(
+        "Input chunks CSV",
+        value=cli.chunks or st.session_state.get("chunks_path", ""),
+        help="CSV must contain columns: source, chunks, chapter",
+    )
+    agent_cfg_path = st.text_input("Agent config", value=cli.agent_config)
+    eval_cfg_path = st.text_input("Evaluation config", value=cli.eval_config)
+    out_dir = st.text_input(
+        "Output directory",
+        value=cli.output_dir or st.session_state.get("out_dir", str(PROJECT_ROOT / "output")),
+    )
+
+    st.session_state["chunks_path"] = chunks_path
+    st.session_state["agent_cfg_path"] = agent_cfg_path
+    st.session_state["eval_cfg_path"] = eval_cfg_path
+    st.session_state["out_dir"] = out_dir
+    st.session_state["question_col"] = cli.question_col
+    st.session_state["answer_col"] = cli.answer_col
+
+    if not chunks_path:
+        st.info("Enter a path to a chunks CSV to continue.")
+        return
+
+    path = Path(chunks_path)
+    if not path.exists():
+        st.error(f"File not found: {path}")
+        return
+
+    try:
+        df = pd.read_csv(path)
+    except Exception as exc:
+        st.error(f"Could not read CSV: {exc}")
+        return
+
+    ok, msg = validate_chunks_csv(df)
+    st.caption(f"File: **{path.name}** · rows: **{len(df)}** · columns: {list(df.columns)}")
+    if ok:
+        st.success(msg)
+    else:
+        st.warning(msg)
+        return
+
+    st.session_state["chunks_df"] = df
+
+    col1, col2 = st.columns(2)
+    with col1:
+        if st.button("Test agent", type="secondary"):
+            try:
+                agent_cfg = AgentConfig.from_yaml(agent_cfg_path)
+                runner = AgentRunner(agent_cfg)
+                resp = runner.invoke("Hello")
+                if resp.success:
+                    st.success(f"Agent OK · latency {resp.latency_ms:.0f} ms · answer: {resp.answer[:120]}…")
+                    st.session_state["agent_ok"] = True
+                else:
+                    st.error(f"Agent call failed: {resp.error}")
+                    st.session_state["agent_ok"] = False
+            except Exception as exc:
+                st.error(f"Agent probe error: {exc}")
+                st.session_state["agent_ok"] = False
+
+    with col2:
+        if st.session_state.get("agent_ok"):
+            st.success("Agent previously verified ✅")
+
+    if st.button("Next → Configure evaluation", type="primary"):
+        st.session_state["screen"] = 2
+        st.rerun()
+
+
+# ---------------------------------------------------------------------------
+# Screen 2 — metrics + stop criteria
+# ---------------------------------------------------------------------------
+def screen_2() -> None:
+    st.markdown('<div class="main-header">🧪 On-the-Fly Chunk Evaluator</div>', unsafe_allow_html=True)
+    st.markdown(
+        '<div class="sub-header">Screen 2 · Metrics and stop criteria</div>',
+        unsafe_allow_html=True,
+    )
+
+    eval_cfg_path = st.session_state.get("eval_cfg_path", str(PROJECT_ROOT / "configs" / "evaluation.yaml"))
+    try:
+        eval_cfg = EvaluationConfig.from_yaml(eval_cfg_path, base_dir=PROJECT_ROOT)
+        defaults = dict(eval_cfg.metrics)
+    except Exception:
+        defaults = {}
+
+    st.subheader("Metrics")
+    selected: List[str] = []
+    cols = st.columns(3)
+    for i, (key, label, hint, default_on) in enumerate(METRIC_CATALOG):
+        init = defaults.get(key, default_on)
+        with cols[i % 3]:
+            if st.checkbox(label, value=bool(init), key=f"metric_{key}", help=hint):
+                selected.append(key)
+    st.session_state["selected_metrics"] = selected
+
+    st.subheader("Stop criteria")
+    mode = st.radio(
+        "Stop rule",
+        options=["Number of test cases", "Until reach confidence"],
+        horizontal=True,
+        key="stop_mode",
+    )
+    if mode == "Number of test cases":
+        n_cases = st.number_input("Number of test cases", min_value=1, value=20, step=1)
+        st.session_state["n_cases"] = int(n_cases)
+        st.session_state["use_moe_stop"] = False
+    else:
+        conf = st.select_slider(
+            "Confidence level",
+            options=[0.80, 0.90, 0.95, 0.98, 0.99],
+            value=0.95,
+            format_func=lambda x: f"{x * 100:.0f}%",
+            key="moe_conf_setup",
+        )
+        target = st.number_input(
+            "Target margin of error (±)",
+            min_value=0.001,
+            max_value=0.5,
+            value=0.05,
+            step=0.005,
+            format="%.3f",
+            help="Stop when worst-case MoE (σ=0.5) ≤ this value for every selected metric.",
+        )
+        max_cases = st.number_input(
+            "Safety max test cases",
+            min_value=1,
+            value=200,
+            step=10,
+            help="Hard upper bound so a run cannot loop forever.",
+        )
+        st.session_state["moe_confidence"] = float(conf)
+        st.session_state["target_moe"] = float(target)
+        st.session_state["n_cases"] = int(max_cases)
+        st.session_state["use_moe_stop"] = True
+
+    c1, c2 = st.columns(2)
+    with c1:
+        if st.button("← Back"):
+            st.session_state["screen"] = 1
+            st.rerun()
+    with c2:
+        if st.button("Run evaluation →", type="primary", disabled=not selected):
+            st.session_state["screen"] = 3
+            st.rerun()
 
 # ---------------------------------------------------------------------------
 # Screen 3 — live evaluation
@@ -201,28 +398,3 @@ def screen_3() -> None:
     if st.button("← Back to configuration"):
         st.session_state["screen"] = 2
         st.rerun()
-
-
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
-def main() -> None:
-    cli = parse_cli_args()
-    if "screen" not in st.session_state:
-        st.session_state["screen"] = 1
-    if "is_running" not in st.session_state:
-        st.session_state["is_running"] = False
-    if "agent_ok" not in st.session_state:
-        st.session_state["agent_ok"] = False
-
-    screen = st.session_state["screen"]
-    if screen == 1:
-        screen_1(cli)
-    elif screen == 2:
-        screen_2()
-    else:
-        screen_3()
-
-
-if __name__ == "__main__":
-    main()

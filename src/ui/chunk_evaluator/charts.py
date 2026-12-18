@@ -1,84 +1,23 @@
+"""Live latency / per-type charts and margin-of-error cards."""
 
+from __future__ import annotations
 
-def score_per_question_ranking(
-    gold_context: str,
-    gold_answer: str,
-    retrieved_chunks: List[Dict[str, Any]],
-    k_values: Sequence[int] = (1, 3, 5, 10),
-    relevance_threshold: float = 0.25,
-) -> Dict[str, MetricResult]:
-    """
-    Score ranking metrics for a *single* question.
+from typing import List, Optional, Sequence
 
-    Gold chunk text is treated as the only relevant document; relevance of each
-    retrieved chunk is decided by ``is_relevant_chunk``.
-    """
-    names = ["mrr", "map"] + [f"ndcg@{k}" for k in k_values]
-    if not HAS_RANX or not retrieved_chunks:
-        return {n: MetricResult(value=None) for n in names}
+import numpy as np
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import streamlit as st
 
-    from ranx import Qrels, Run, evaluate as ranx_evaluate
-
-    t0 = time.perf_counter()
-    qrels: Dict[str, int] = {}
-    run: Dict[str, float] = {}
-    for pos, c in enumerate(retrieved_chunks):
-        cid = str(c.get("chunk_id", pos))
-        score = chunk_score(c)
-        run[cid] = max(score, run.get(cid, score))
-        if is_relevant_chunk(
-            chunk_to_text(c), gold_context, gold_answer, threshold=relevance_threshold
-        ):
-            qrels[cid] = 1
-
-    latency = (time.perf_counter() - t0) * 1000.0
-    if not qrels or not run:
-        return {n: MetricResult(latency_ms=latency / max(len(names), 1)) for n in names}
-
-    try:
-        results = ranx_evaluate(
-            Qrels({"q0": qrels}),
-            Run({"q0": run}),
-            names,
-            make_comparable=True,
-        )
-        out: Dict[str, MetricResult] = {}
-        for n in names:
-            val = float(results.get(n, np.nan))
-            out[n] = MetricResult(
-                value=None if np.isnan(val) else val,
-                latency_ms=latency / len(names),
-                confidence=0.85,
-                margin_of_error=0.02,
-            )
-        return out
-    except Exception as exc:
-        return {
-            n: MetricResult(latency_ms=latency / len(names), error=str(exc))
-            for n in names
-        }
-
-
-def all_metrics_meet_moe(
-    results: List[Dict[str, Any]],
-    metric_keys: Sequence[str],
-    confidence: float,
-    target_moe: float,
-) -> bool:
-    """True when worst-case MoE (σ=0.5) for every selected metric is ≤ target."""
-    n = len(results)
-    if n <= 0:
-        return False
-    moe = margin_of_error(n, confidence, PESSIMISTIC_STDEV)
-    if np.isnan(moe) or moe > target_moe:
-        return False
-    for key in metric_keys:
-        if key not in PER_QUESTION_RANKING and not any(
-            key in r and r[key] is not None and not (isinstance(r[key], float) and np.isnan(r[key]))
-            for r in results
-        ):
-            continue
-    return True
+from ui.chunk_evaluator.constants import PER_QUESTION_RANKING
+from ui.common import (
+    END_TO_END_METRICS,
+    GENERATION_METRICS,
+    RETRIEVAL_METRICS,
+    available_metrics,
+    margin_of_error,
+)
 
 
 # ---------------------------------------------------------------------------
