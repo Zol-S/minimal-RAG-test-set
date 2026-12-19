@@ -69,7 +69,7 @@ THEMES: Dict[str, Dict[str, str]] = {
     },
 }
 
-# Line colours for the four latency series: agent, retrieval, generation, end-to-end.
+# Line colours for the latency series: question generation, agent response, evaluation.
 LATENCY_SERIES: Dict[str, List[str]] = {
     "light": ["#1A7FA6", "#1C2541", "#D97706", "#C9A26E"],
     "dark": ["#5BC0DE", "#F4D6B0", "#D97706", "#A9B8CC"],
@@ -170,6 +170,7 @@ _BASE_CSS = """
 .js-plotly-plot .main-svg .g-xtitle text,.js-plotly-plot .main-svg .g-ytitle text{fill:var(--otf-muted)!important}
 .js-plotly-plot .main-svg .gtitle,.js-plotly-plot .main-svg .legendtext,
 .js-plotly-plot .main-svg .legendtitletext{fill:var(--otf-text)!important}
+.js-plotly-plot .main-svg text.bartext{fill:var(--otf-text)!important}
 .js-plotly-plot .main-svg .gridlayer path,.js-plotly-plot .main-svg .zerolinelayer path{stroke:var(--otf-grid)!important}
 /* latency lines follow the toggle without a redraw */
 [class*="_lat_line"] .scatterlayer .trace:nth-child(1) .js-line,[class*="_lat_line"] .legend .traces:nth-child(1) .js-line{stroke:var(--otf-series-1)!important}
