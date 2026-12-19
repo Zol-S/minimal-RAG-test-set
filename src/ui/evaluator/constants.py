@@ -25,20 +25,11 @@ METRIC_CATALOG = [
     ("metric_bleu", "BLEU", None, True),
     ("metric_chrf", "CHRF", None, True),
     ("metric_rouge_l", "ROUGE-L", None, True),
-    # Per-question ranking (gold chunk = relevant)
-    ("mrr", "MRR (per-question)", None, True),
-    ("map", "MAP (per-question)", None, True),
-    ("ndcg@1", "nDCG@1 (per-question)", None, True),
-    ("ndcg@3", "nDCG@3 (per-question)", None, True),
-    ("ndcg@5", "nDCG@5 (per-question)", None, True),
-    ("ndcg@10", "nDCG@10 (per-question)", None, True),
-    # Existing corpus-level ranking kept for compatibility
-    ("corpus_mrr", "MRR (corpus)", None, False),
-    ("corpus_map", "MAP (corpus)", None, False),
-    ("corpus_ndcg@1", "nDCG@1 (corpus)", None, False),
-    ("corpus_ndcg@3", "nDCG@3 (corpus)", None, False),
-    ("corpus_ndcg@5", "nDCG@5 (corpus)", None, False),
-    ("corpus_ndcg@10", "nDCG@10 (corpus)", None, False),
+    ("mrr", "MRR", None, True),
+    ("map", "MAP", None, True),
+    ("ndcg@1", "nDCG@1", None, True),
+    ("ndcg@3", "nDCG@3", None, True),
+    ("ndcg@5", "nDCG@5", None, True),
 ]
 
 PER_QUESTION_RANKING = {"mrr", "map", "ndcg@1", "ndcg@3", "ndcg@5", "ndcg@10"}

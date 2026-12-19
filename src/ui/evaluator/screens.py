@@ -43,15 +43,15 @@ from ui.evaluator.post_run import render_post_run_tabs
 # Screen 1 — validate CSV + test agent
 # ---------------------------------------------------------------------------
 def screen_1(cli: argparse.Namespace) -> None:
-    st.markdown('<div class="main-header">🧪 On-the-Fly Chunk Evaluator</div>', unsafe_allow_html=True)
+    st.markdown('<div class="main-header">🧪 On-the-Fly Evaluator</div>', unsafe_allow_html=True)
     st.markdown(
-        '<div class="sub-header">Screen 1 · Validate input CSV and probe the agent</div>',
+        '<div class="sub-header">Validate input CSV and probe the agent</div>',
         unsafe_allow_html=True,
     )
 
     chunks_path = st.text_input(
-        "Input chunks CSV",
-        value=cli.input_csv or st.session_state.get("chunks_path", ""),
+        "Input CSV",
+        value=cli.input_csv,
         help="CSV must contain columns: source, chunks, chapter",
     )
     agent_cfg_path = st.text_input("Agent config", value=cli.agent_config)
@@ -110,10 +110,6 @@ def screen_1(cli: argparse.Namespace) -> None:
                 st.error(f"Agent probe error: {exc}")
                 st.session_state["agent_ok"] = False
 
-    with col2:
-        if st.session_state.get("agent_ok"):
-            st.success("Agent previously verified ✅")
-
     if st.button("Next → Configure evaluation", type="primary"):
         st.session_state["screen"] = 2
         st.rerun()
@@ -123,9 +119,9 @@ def screen_1(cli: argparse.Namespace) -> None:
 # Screen 2 — metrics + stop criteria
 # ---------------------------------------------------------------------------
 def screen_2() -> None:
-    st.markdown('<div class="main-header">🧪 On-the-Fly Chunk Evaluator</div>', unsafe_allow_html=True)
+    st.markdown('<div class="main-header">🧪 On-the-Fly Evaluator</div>', unsafe_allow_html=True)
     st.markdown(
-        '<div class="sub-header">Screen 2 · Metrics and stop criteria</div>',
+        '<div class="sub-header">Metrics and stop criteria</div>',
         unsafe_allow_html=True,
     )
 
@@ -200,9 +196,9 @@ def screen_2() -> None:
 # Screen 3 — live evaluation
 # ---------------------------------------------------------------------------
 def screen_3() -> None:
-    st.markdown('<div class="main-header">🧪 On-the-Fly Chunk Evaluator</div>', unsafe_allow_html=True)
+    st.markdown('<div class="main-header">🧪 On-the-Fly Evaluator</div>', unsafe_allow_html=True)
     st.markdown(
-        '<div class="sub-header">Screen 3 · Live evaluation</div>',
+        '<div class="sub-header">Live evaluation</div>',
         unsafe_allow_html=True,
     )
 
