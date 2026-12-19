@@ -11,16 +11,16 @@ from typing import Any, Dict, List
 import pandas as pd
 import streamlit as st
 
-from core.agent_runner import AgentRunner
+from core.agent_runner import AgentResponse, AgentRunner
 from core.config import AgentConfig, EvaluationConfig, load_llm_config
 from core.data_prep import cell_text
-from core.evaluator import OnTheFlyEvaluator, RowEvaluation
+from core.evaluator import _TELEMETRY_KEYS, OnTheFlyEvaluator, RowEvaluation
 from core.question_generator import QuestionGenerator
 from core.results_io import resolve_output_path, write_csv_atomic
 from ui.evaluator.charts import (
+    render_failure_mode_counts,
     render_latency_charts,
     render_moe_cards,
-    render_type_metric_chart,
 )
 from ui.evaluator.constants import (
     FAILURE_MODES,
@@ -39,14 +39,44 @@ from ui.evaluator.paths import PROJECT_ROOT
 from ui.evaluator.post_run import render_post_run_tabs
 
 
+def _truncate(text: str, limit: int) -> str:
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def _merge_agent_extra(row_extra: Dict[str, Any], agent_extra: Dict[str, Any]) -> Dict[str, Any]:
+    """Same column order as ``OnTheFlyEvaluator.evaluate_row_async``:
+    input columns, known telemetry, then the remaining agent fields."""
+    merged = dict(row_extra)
+    agent_extra = dict(agent_extra or {})
+    for key in _TELEMETRY_KEYS:
+        if key in agent_extra:
+            merged.setdefault(key, agent_extra[key])
+    for k, v in agent_extra.items():
+        merged.setdefault(k, v)
+    return merged
+
+
 # ---------------------------------------------------------------------------
 # Screen 1 — validate CSV + test agent
 # ---------------------------------------------------------------------------
 def screen_1(cli: argparse.Namespace) -> None:
-    st.markdown('<div class="main-header">🧪 On-the-Fly Evaluator</div>', unsafe_allow_html=True)
+    st.markdown('<div class="main-header">minimal RAG tester v1.0</div>', unsafe_allow_html=True)
     st.markdown(
         '<div class="sub-header">Validate input CSV and probe the agent</div>',
         unsafe_allow_html=True,
+    )
+    st.markdown(
+        "minimal RAG tester evaluates a retrieval-augmented generation (RAG) agent "
+        "on the fly, straight from a CSV of document chunks. For every test case it "
+        "picks a failure mode (single-hop, multi-hop, unsupported, ambiguous and "
+        "more), samples matching chunks and has an LLM write a question with a "
+        "reference answer. It then sends the question to your agent and scores the "
+        "reply with the metrics you choose: retrieval quality, answer faithfulness "
+        "and correctness, lexical similarity and per-question ranking (MRR, MAP, "
+        "nDCG) against the gold chunk. Progress, latency and the margin of error are "
+        "shown live while every result is written to an output CSV. Start by "
+        "pointing to your chunks CSV and configs below and testing the agent."
     )
 
     chunks_path = st.text_input(
@@ -146,7 +176,19 @@ def screen_2() -> None:
     mode = st.radio(
         "Stop rule",
         options=["Number of test cases", "Until reach confidence"],
-        horizontal=True,
+        captions=[
+            "Runs a fixed number of test cases, then stops. Failure modes are used "
+            "in turn, so the questions are spread evenly across them. Choose this "
+            "when you want a predictable run time and cost, for example a quick "
+            "smoke test or a run you will compare with an earlier one of the same size.",
+            "Keeps generating and scoring questions until the worst-case margin of "
+            "error (σ = 0.5) of every selected metric is at or below the target at "
+            "the chosen confidence level, so the scores are statistically reliable "
+            "without guessing a sample size up front. A tighter target or higher "
+            "confidence needs more questions; the safety maximum stops the run "
+            "even if the target is never reached.",
+        ],
+        label_visibility="collapsed",
         key="stop_mode",
     )
     if mode == "Number of test cases":
@@ -263,6 +305,7 @@ def screen_3() -> None:
         return
 
     st.caption(f"Output → `{out_path}` · stop: {'MoE ≤ ' + str(target_moe) if use_moe_stop else str(n_target) + ' cases'}")
+    st.caption("The output file is updated during the evaluation: it is rewritten after every evaluated question.")
 
     progress_bar = st.progress(0.0, text="Starting…")
     stage_ph = st.empty()
@@ -272,6 +315,8 @@ def screen_3() -> None:
     type_ph = st.empty()
 
     results: List[Dict[str, Any]] = []
+    timings: List[Dict[str, float]] = []
+    generated_per_mode: Dict[str, int] = {m: 0 for m in FAILURE_MODES}
     mode_cycle = list(FAILURE_MODES)
     mode_idx = 0
     t_start = time.perf_counter()
@@ -283,6 +328,8 @@ def screen_3() -> None:
             mode_idx += 1
 
             render_stage_pipe(stage_ph, 0)
+            status.info(f"**Current:** {mode}\n\nGenerating question…")
+            t_gen = time.perf_counter()
             sample = sample_one_for_mode(chunks_df, mode)
             if sample is None:
                 status.warning(f"Could not sample for mode {mode}; skipping.")
@@ -299,6 +346,13 @@ def screen_3() -> None:
             q_row = qa_df.iloc[0]
             question = cell_text(q_row.get("question"))
             answer = cell_text(q_row.get("answer"))
+            question_gen_s = time.perf_counter() - t_gen
+            generated_per_mode[mode] = generated_per_mode.get(mode, 0) + 1
+            status.info(
+                f"**Current:** {mode}\n\n"
+                f"**Question:** {_truncate(question, 160)}\n\n"
+                "Waiting for the agent…"
+            )
             gold_chunks = q_row.get("chunks")
             if isinstance(gold_chunks, list):
                 gold_context = " | ".join(str(c) for c in gold_chunks)
@@ -306,24 +360,61 @@ def screen_3() -> None:
                 gold_context = cell_text(gold_chunks)
 
             render_stage_pipe(stage_ph, 1)
+            row_extra = {
+                "type": mode,
+                "source": sample.get("source"),
+                "chapter": sample.get("chapter"),
+            }
             try:
-                ev: RowEvaluation = asyncio.run(
-                    evaluator.evaluate_row_async(
-                        question=question,
-                        reference=answer,
-                        extra={
-                            "type": mode,
-                            "source": sample.get("source"),
-                            "chapter": sample.get("chapter"),
-                        },
-                        gold_context=gold_context,
-                    )
-                )
+                resp: AgentResponse = agent.invoke(question)
             except Exception as exc:
                 status.error(f"Evaluation failed: {exc}")
                 continue
+            agent_reply = (
+                _truncate(resp.answer, 240) if resp.success
+                else f"Agent call failed: {resp.error}"
+            )
+            status.info(
+                f"**Current:** {mode}\n\n"
+                f"**Question:** {_truncate(question, 160)}\n\n"
+                f"**Answer:** {agent_reply}"
+            )
 
             render_stage_pipe(stage_ph, 2)
+            t_eval = time.perf_counter()
+            merged_extra = _merge_agent_extra(row_extra, resp.extra)
+            if resp.success:
+                try:
+                    ev: RowEvaluation = asyncio.run(
+                        evaluator.evaluate_row_async(
+                            question=question,
+                            reference=answer,
+                            precomputed_answer=resp.answer,
+                            precomputed_contexts=resp.contexts,
+                            precomputed_chunks=resp.chunks,
+                            extra=merged_extra,
+                            gold_context=gold_context,
+                        )
+                    )
+                except Exception as exc:
+                    status.error(f"Evaluation failed: {exc}")
+                    continue
+                ev.agent_latency_ms = resp.latency_ms
+            else:
+                # A failed agent call has no answer to judge: no metrics.
+                ev = RowEvaluation(
+                    question=question,
+                    reference=answer,
+                    generation_answer=resp.answer,
+                    contexts=list(resp.contexts),
+                    agent_latency_ms=resp.latency_ms,
+                    agent_success=False,
+                    agent_error=resp.error,
+                    extra=merged_extra,
+                    gold_context=gold_context,
+                    chunks=list(resp.chunks or []),
+                )
+
             if per_q_ranking_enabled and ev.agent_success:
                 ranking = score_per_question_ranking(
                     gold_context=gold_context,
@@ -340,6 +431,14 @@ def screen_3() -> None:
             flat = ev.to_flat_dict()
             flat["type"] = mode
             results.append(flat)
+            timings.append(
+                {
+                    "row": len(results),
+                    "question_gen_s": question_gen_s,
+                    "agent_s": resp.latency_ms / 1000.0,
+                    "evaluation_s": time.perf_counter() - t_eval,
+                }
+            )
 
             done = len(results)
             elapsed = time.perf_counter() - t_start
@@ -353,20 +452,16 @@ def screen_3() -> None:
                     f"elapsed {format_eta(elapsed)} · ETA {format_eta(remaining)}"
                 ),
             )
-            status.info(
-                f"**Last ({mode}):** {question[:100]}{'…' if len(question) > 100 else ''}\n\n"
-                f"Agent: {'✅' if ev.agent_success else '❌'} · "
-                f"Latency: {ev.agent_latency_ms:.0f} ms · Contexts: {len(ev.contexts)}"
-            )
-
             live_df = pd.DataFrame(results)
             st.session_state["live_results"] = live_df
             with moe_ph.container():
                 render_moe_cards(done, confidence, target_moe)
             with latency_ph.container():
-                render_latency_charts(live_df, key_prefix=f"live_{done}")
+                render_latency_charts(pd.DataFrame(timings), key_prefix=f"live_{done}")
             with type_ph.container():
-                render_type_metric_chart(live_df, key_prefix=f"live_type_{done}")
+                render_failure_mode_counts(
+                    generated_per_mode, FAILURE_MODES, key_prefix=f"live_type_{done}"
+                )
 
             write_csv_atomic(live_df, out_path)
 
