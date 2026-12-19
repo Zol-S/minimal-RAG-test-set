@@ -36,6 +36,7 @@ import streamlit as st  # noqa: E402
 
 from ui.evaluator.cli import parse_cli_args  # noqa: E402
 from ui.evaluator.screens import screen_1, screen_2, screen_3  # noqa: E402
+from ui.evaluator.theme import apply_theme, render_theme_footer  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Page config
@@ -47,15 +48,8 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-st.markdown(
-    """
-<style>
-    .main-header { font-size: 2.0rem; font-weight: 700; color: #1f77b4; }
-    .sub-header  { font-size: 1.0rem; color: #555; margin-bottom: 1rem; }
-</style>
-""",
-    unsafe_allow_html=True,
-)
+# Light theme by default; the footer toggle switches to dark.
+apply_theme()
 
 
 # ---------------------------------------------------------------------------
@@ -77,6 +71,8 @@ def main() -> None:
         screen_2()
     else:
         screen_3()
+
+    render_theme_footer()
 
 
 if __name__ == "__main__":

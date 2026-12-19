@@ -38,14 +38,14 @@ STAGES = ["Generating question", "Querying agent", "Evaluating answer"]
 ICONS = ["❓", "🤖", "⚖️"]
 STAGE_CSS = """
 <style>
-.pipe{display:flex;align-items:center;gap:8px;margin:12px 0}
-.node{flex:1;padding:10px;border-radius:10px;text-align:center;
-      border:2px solid #ddd;color:#999;font-size:0.9rem}
-.node.done{border-color:#2e7d32;color:#2e7d32}
-.node.active{border-color:#1976d2;color:#1976d2;font-weight:600;
-      animation:pulse 1.2s ease-in-out infinite}
-.arrow{color:#bbb}
-@keyframes pulse{0%,100%{box-shadow:0 0 0 0 rgba(25,118,210,.5)}
-                 50%{box-shadow:0 0 0 8px rgba(25,118,210,0)}}
+.pipe{display:flex;align-items:center;gap:10px;margin:12px 0;flex-wrap:wrap}
+.node{flex:1 1 160px;padding:12px;border-radius:14px;text-align:center;font-size:0.95rem;
+  border:1.5px dashed var(--otf-border);color:var(--otf-muted)}
+.node.done{border:1.5px solid var(--otf-accent);color:var(--otf-accent);background:var(--otf-accent-soft)}
+.node.active{border:1.5px solid var(--otf-amber);color:var(--otf-heading);background:var(--otf-amber-soft);
+  font-weight:600;animation:otf-pulse 1.4s ease-in-out infinite}
+.arrow{color:var(--otf-border)}
+@keyframes otf-pulse{0%,100%{box-shadow:0 0 0 0 rgba(217,119,6,.55)}50%{box-shadow:0 0 0 9px rgba(217,119,6,0)}}
+@media (prefers-reduced-motion: reduce){.node.active{animation:none}}
 </style>
 """
