@@ -11,6 +11,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from ui.evaluator.constants import PER_QUESTION_RANKING
+from ui.evaluator.theme import colorway, latency_colors, style_fig
 from ui.common import (
     END_TO_END_METRICS,
     GENERATION_METRICS,
@@ -65,11 +66,12 @@ def render_latency_charts(df: pd.DataFrame, key_prefix: str = "live") -> None:
         return
     st.subheader("Latency over questions")
     fig = go.Figure()
+    c_agent, c_ret, c_gen, c_e2e = latency_colors()
     for col, name, color in [
-        ("agent_ms", "Agent call", "#1f77b4"),
-        ("retrieval_ms", "Retrieval metrics (mean)", "#2ca02c"),
-        ("generation_ms", "Generation metrics (mean)", "#ff7f0e"),
-        ("end_to_end_ms", "End-to-end metrics (mean)", "#d62728"),
+        ("agent_ms", "Agent call", c_agent),
+        ("retrieval_ms", "Retrieval metrics (mean)", c_ret),
+        ("generation_ms", "Generation metrics (mean)", c_gen),
+        ("end_to_end_ms", "End-to-end metrics (mean)", c_e2e),
     ]:
         if lat_df[col].notna().any():
             fig.add_trace(
@@ -89,7 +91,8 @@ def render_latency_charts(df: pd.DataFrame, key_prefix: str = "live") -> None:
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
         margin=dict(t=40, b=40),
     )
-    st.plotly_chart(fig, width="stretch", key=f"{key_prefix}_lat_line")
+    style_fig(fig)
+    st.plotly_chart(fig, width="stretch", theme=None, key=f"{key_prefix}_lat_line")
 
 
 def build_type_means(df: pd.DataFrame) -> Optional[pd.DataFrame]:
@@ -142,10 +145,12 @@ def render_type_metric_chart(df: pd.DataFrame, key_prefix: str = "live") -> None
             "group": "Group",
         },
         range_y=[0, 1.05],
+        color_discrete_sequence=colorway(),
     )
     fig.update_traces(marker=dict(size=12))
     fig.update_layout(height=380)
-    st.plotly_chart(fig, width="stretch", key=f"{key_prefix}_type_means")
+    style_fig(fig)
+    st.plotly_chart(fig, width="stretch", theme=None, key=f"{key_prefix}_type_means")
 
 
 def render_moe_cards(n: int, confidence: float, target_moe: float) -> None:
