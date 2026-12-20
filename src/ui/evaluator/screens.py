@@ -35,6 +35,19 @@ from ui.evaluator.helpers import (
     score_per_question_ranking,
     validate_chunks_csv,
 )
+from ui.evaluator.live_panels import (
+    DashboardSettings,
+    RunHealth,
+    compute_metric_summary,
+    render_attribution,
+    render_convergence,
+    render_cost_panel,
+    render_pass_rate,
+    render_run_health,
+    render_score_by_mode,
+    render_score_cards,
+    score_metrics,
+)
 from ui.evaluator.paths import PROJECT_ROOT
 from ui.evaluator.post_run import render_post_run_tabs
 
@@ -224,6 +237,44 @@ def screen_2() -> None:
         st.session_state["n_cases"] = int(max_cases)
         st.session_state["use_moe_stop"] = True
 
+    with st.expander("Dashboard settings", expanded=False):
+        prev: DashboardSettings = st.session_state.get("dashboard_settings") or DashboardSettings()
+        t1, t2 = st.columns(2)
+        pass_threshold = t1.slider(
+            "Pass threshold",
+            min_value=0.0,
+            max_value=1.0,
+            value=float(prev.pass_threshold),
+            step=0.05,
+            help="A question passes when its main correctness metric is at or above this value.",
+        )
+        signal_threshold = t2.slider(
+            "Attribution threshold",
+            min_value=0.0,
+            max_value=1.0,
+            value=float(prev.signal_threshold),
+            step=0.05,
+            help="Scores below this count as low when sorting answers into retrieval miss, "
+            "generation miss or hallucination.",
+        )
+        st.caption("Token prices in USD per 1M tokens (leave at 0 to show tokens only).")
+        p1, p2, p3, p4 = st.columns(4)
+        agent_in = p1.number_input("Agent input", min_value=0.0, value=float(prev.agent_price_in), step=0.05, format="%.3f")
+        agent_out = p2.number_input("Agent output", min_value=0.0, value=float(prev.agent_price_out), step=0.05, format="%.3f")
+        judge_in = p3.number_input(
+            "Judge input", min_value=0.0, value=float(prev.judge_price_in), step=0.05, format="%.3f",
+            help="Used for the metric LLM and the question generator.",
+        )
+        judge_out = p4.number_input("Judge output", min_value=0.0, value=float(prev.judge_price_out), step=0.05, format="%.3f")
+        st.session_state["dashboard_settings"] = DashboardSettings(
+            pass_threshold=float(pass_threshold),
+            signal_threshold=float(signal_threshold),
+            agent_price_in=float(agent_in),
+            agent_price_out=float(agent_out),
+            judge_price_in=float(judge_in),
+            judge_price_out=float(judge_out),
+        )
+
     c1, c2 = st.columns(2)
     with c1:
         if st.button("← Back"):
@@ -307,18 +358,47 @@ def screen_3() -> None:
     st.caption(f"Output → `{out_path}` · stop: {'MoE ≤ ' + str(target_moe) if use_moe_stop else str(n_target) + ' cases'}")
     st.caption("The output file is updated during the evaluation: it is rewritten after every evaluated question.")
 
+    # Previous run in the same output file (read before it is overwritten) → Δ on score cards.
+    baseline_df = None
+    if out_path.exists():
+        try:
+            baseline_df = pd.read_csv(out_path)
+        except Exception:
+            baseline_df = None
+    dash: DashboardSettings = st.session_state.get("dashboard_settings") or DashboardSettings()
+
     progress_bar = st.progress(0.0, text="Starting…")
     stage_ph = st.empty()
     status = st.empty()
+    scores_ph = st.empty()
     moe_ph = st.empty()
     latency_ph = st.empty()
     type_ph = st.empty()
+    mode_scores_ph = st.empty()
+    convergence_ph = st.empty()
+    attribution_ph = st.empty()
+    pass_ph = st.empty()
+    health_ph = st.empty()
+    cost_ph = st.empty()
 
     results: List[Dict[str, Any]] = []
     timings: List[Dict[str, float]] = []
     generated_per_mode: Dict[str, int] = {m: 0 for m in FAILURE_MODES}
     mode_cycle = list(FAILURE_MODES)
     mode_idx = 0
+    health = RunHealth()
+    gen_usage: List[Dict[str, float]] = []  # question-generator tokens, aligned with ``results``
+
+    def _render_health(key: str) -> None:
+        with health_ph.container():
+            render_run_health(
+                pd.DataFrame(results) if results else None, health, selected, key_prefix=key
+            )
+
+    def _skip(reason: str, mode_name: str) -> None:
+        health.skip(reason, mode_name)
+        _render_health(f"live_health_skip_{health.attempted}")
+
     t_start = time.perf_counter()
     st.session_state["is_running"] = True
 
@@ -326,6 +406,7 @@ def screen_3() -> None:
         for i in range(n_target):
             mode = mode_cycle[mode_idx % len(mode_cycle)]
             mode_idx += 1
+            health.attempted += 1
 
             render_stage_pipe(stage_ph, 0)
             status.info(f"**Current:** {mode}\n\nGenerating question…")
@@ -333,20 +414,28 @@ def screen_3() -> None:
             sample = sample_one_for_mode(chunks_df, mode)
             if sample is None:
                 status.warning(f"Could not sample for mode {mode}; skipping.")
+                _skip("sampling failed", mode)
                 continue
             sample_df = pd.DataFrame([sample])
             try:
                 qa_df = generator.generate(sample_df)
             except Exception as exc:
                 status.warning(f"Question generation failed ({mode}): {exc}")
+                _skip("question generation failed", mode)
                 continue
             if qa_df.empty:
                 status.warning(f"Empty generation for mode {mode}; skipping.")
+                _skip("question generation empty", mode)
                 continue
             q_row = qa_df.iloc[0]
             question = cell_text(q_row.get("question"))
             answer = cell_text(q_row.get("answer"))
             question_gen_s = time.perf_counter() - t_gen
+            row_gen_usage = {
+                "input": pd.to_numeric(q_row.get("input_token_count"), errors="coerce"),
+                "output": pd.to_numeric(q_row.get("output_token_count"), errors="coerce"),
+            }
+            row_gen_usage = {k: (0.0 if pd.isna(v) else float(v)) for k, v in row_gen_usage.items()}
             generated_per_mode[mode] = generated_per_mode.get(mode, 0) + 1
             status.info(
                 f"**Current:** {mode}\n\n"
@@ -369,6 +458,7 @@ def screen_3() -> None:
                 resp: AgentResponse = agent.invoke(question)
             except Exception as exc:
                 status.error(f"Evaluation failed: {exc}")
+                _skip("agent call raised", mode)
                 continue
             agent_reply = (
                 _truncate(resp.answer, 240) if resp.success
@@ -398,6 +488,7 @@ def screen_3() -> None:
                     )
                 except Exception as exc:
                     status.error(f"Evaluation failed: {exc}")
+                    _skip("evaluation raised", mode)
                     continue
                 ev.agent_latency_ms = resp.latency_ms
             else:
@@ -431,6 +522,7 @@ def screen_3() -> None:
             flat = ev.to_flat_dict()
             flat["type"] = mode
             results.append(flat)
+            gen_usage.append(row_gen_usage)
             timings.append(
                 {
                     "row": len(results),
@@ -461,6 +553,51 @@ def screen_3() -> None:
             with type_ph.container():
                 render_failure_mode_counts(
                     generated_per_mode, FAILURE_MODES, key_prefix=f"live_type_{done}"
+                )
+
+            # Additional live panels (the original charts above are unchanged).
+            summary = compute_metric_summary(
+                live_df,
+                score_metrics(live_df, selected),
+                confidence,
+                target_moe if use_moe_stop else None,
+            )
+            if use_moe_stop:
+                needed = [int(v) for v in summary.get("n_needed", pd.Series(dtype=float)).dropna()]
+                questions_remaining = (
+                    min(max(needed) - done, n_target - done) if needed else n_target - done
+                )
+            else:
+                questions_remaining = n_target - done
+            with scores_ph.container():
+                render_score_cards(
+                    live_df,
+                    selected,
+                    confidence,
+                    target_moe if use_moe_stop else None,
+                    baseline=baseline_df,
+                )
+            with mode_scores_ph.container():
+                render_score_by_mode(live_df, selected, FAILURE_MODES, key_prefix=f"live_ms_{done}")
+            with convergence_ph.container():
+                render_convergence(live_df, selected, confidence, key_prefix=f"live_conv_{done}")
+            with attribution_ph.container():
+                render_attribution(
+                    live_df, FAILURE_MODES, dash.signal_threshold, key_prefix=f"live_attr_{done}"
+                )
+            with pass_ph.container():
+                render_pass_rate(
+                    live_df, selected, FAILURE_MODES, dash.pass_threshold, key_prefix=f"live_pass_{done}"
+                )
+            _render_health(f"live_health_{done}")
+            with cost_ph.container():
+                render_cost_panel(
+                    live_df,
+                    selected,
+                    dash,
+                    gen_usage,
+                    max(questions_remaining, 0),
+                    key_prefix=f"live_cost_{done}",
                 )
 
             write_csv_atomic(live_df, out_path)
