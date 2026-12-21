@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import dataclasses
 import time
 from pathlib import Path
 from typing import Any, Dict, List
@@ -70,6 +71,20 @@ def _merge_agent_extra(row_extra: Dict[str, Any], agent_extra: Dict[str, Any]) -
     for k, v in agent_extra.items():
         merged.setdefault(k, v)
     return merged
+
+
+def _with_config_prices(
+    settings: DashboardSettings, agent_cfg: AgentConfig, eval_cfg: EvaluationConfig
+) -> DashboardSettings:
+    """Token prices come from the YAML configs: the agent's from agent.yaml, the
+    judge's (also used for the question generator) from the llm.yaml entry."""
+    return dataclasses.replace(
+        settings,
+        agent_price_in=float(agent_cfg.input_token_price_per_million_tokens),
+        agent_price_out=float(agent_cfg.output_token_price_per_million_tokens),
+        judge_price_in=float(eval_cfg.llm_input_price),
+        judge_price_out=float(eval_cfg.llm_output_price),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -259,23 +274,26 @@ def screen_2() -> None:
             help="Scores below this count as low when sorting answers into retrieval miss, "
             "generation miss or hallucination.",
         )
-        st.caption("Token prices in USD per 1M tokens (leave at 0 to show tokens only).")
-        p1, p2, p3, p4 = st.columns(4)
-        agent_in = p1.number_input("Agent input", min_value=0.0, value=float(prev.agent_price_in), step=0.05, format="%.3f")
-        agent_out = p2.number_input("Agent output", min_value=0.0, value=float(prev.agent_price_out), step=0.05, format="%.3f")
-        judge_in = p3.number_input(
-            "Judge input", min_value=0.0, value=float(prev.judge_price_in), step=0.05, format="%.3f",
-            help="Used for the metric LLM and the question generator.",
-        )
-        judge_out = p4.number_input("Judge output", min_value=0.0, value=float(prev.judge_price_out), step=0.05, format="%.3f")
-        st.session_state["dashboard_settings"] = DashboardSettings(
+        settings = DashboardSettings(
             pass_threshold=float(pass_threshold),
             signal_threshold=float(signal_threshold),
-            agent_price_in=float(agent_in),
-            agent_price_out=float(agent_out),
-            judge_price_in=float(judge_in),
-            judge_price_out=float(judge_out),
         )
+        try:
+            agent_cfg = AgentConfig.from_yaml(
+                st.session_state.get("agent_cfg_path", str(PROJECT_ROOT / "configs" / "agent.yaml"))
+            )
+            price_cfg = EvaluationConfig.from_yaml(eval_cfg_path, base_dir=PROJECT_ROOT)
+            settings = _with_config_prices(settings, agent_cfg, price_cfg)
+            st.caption(
+                "Token prices (USD per 1M tokens, read from the YAML configs): "
+                f"agent {settings.agent_price_in:g} in / {settings.agent_price_out:g} out "
+                f"(agent.yaml) · judge and question generator {settings.judge_price_in:g} in / "
+                f"{settings.judge_price_out:g} out (llm.yaml entry '{price_cfg.llm_entry}')."
+                + ("" if settings.has_prices else " All prices are 0, so only token counts are shown.")
+            )
+        except Exception as exc:
+            st.warning(f"Could not read token prices from the configs: {exc}")
+        st.session_state["dashboard_settings"] = settings
 
     c1, c2 = st.columns(2)
     with c1:
@@ -367,7 +385,9 @@ def screen_3() -> None:
             baseline_df = pd.read_csv(out_path)
         except Exception:
             baseline_df = None
-    dash: DashboardSettings = st.session_state.get("dashboard_settings") or DashboardSettings()
+    dash: DashboardSettings = _with_config_prices(
+        st.session_state.get("dashboard_settings") or DashboardSettings(), agent_cfg, eval_cfg
+    )
 
     progress_bar = st.progress(0.0, text="Starting…")
     stage_ph = st.empty()

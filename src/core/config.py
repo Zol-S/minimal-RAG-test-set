@@ -50,6 +50,24 @@ def load_yaml(path: str | Path) -> Dict[str, Any]:
         return yaml.safe_load(fh) or {}
 
 
+INPUT_PRICE_KEY = "input_token_price_per_million_tokens"
+OUTPUT_PRICE_KEY = "output_token_price_per_million_tokens"
+
+
+def _price(data: Dict[str, Any], key: str, source: str) -> float:
+    """Token price in USD per 1M tokens; 0.0 when the key is missing or empty."""
+    raw = data.get(key)
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return 0.0
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"'{key}' in {source} must be a number, got {raw!r}") from None
+    if value < 0:
+        raise ValueError(f"'{key}' in {source} must not be negative, got {value}")
+    return value
+
+
 def load_llm_config(
     config_path: Optional[str],
     entry: str,
@@ -57,7 +75,8 @@ def load_llm_config(
     """
     Load one named entry from llm.yaml.
 
-    Returns a dict with provider, model, api_key and base_url. ``provider`` is the
+    Returns a dict with provider, model, api_key, base_url and the token prices
+    (``input_price`` / ``output_price``, USD per 1M tokens). ``provider`` is the
     LiteLLM-style model string (e.g. ``anthropic/claude-haiku-5-5``); ``model`` is the
     bare model name for OpenAI-compatible clients. Nothing is written to the process
     environment; callers pass ``api_key`` / ``base_url`` to the client explicitly.
@@ -99,6 +118,8 @@ def load_llm_config(
         "model": model,
         "api_key": api_key,
         "base_url": base_url,
+        "input_price": _price(entry_cfg, INPUT_PRICE_KEY, f"{config_path} [{entry}]"),
+        "output_price": _price(entry_cfg, OUTPUT_PRICE_KEY, f"{config_path} [{entry}]"),
     }
 
 
@@ -116,6 +137,9 @@ class AgentConfig:
     contexts_key: str = "chunks"
     contexts_key_fallback: str = "contexts"
     plain_text_fallback: bool = True
+    # USD per 1M tokens, used for the cost panels (0 = unknown)
+    input_token_price_per_million_tokens: float = 0.0
+    output_token_price_per_million_tokens: float = 0.0
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> "AgentConfig":
@@ -136,6 +160,8 @@ class AgentConfig:
             answer_key=data.get("answer_key", "answer"),
             contexts_key=data.get("contexts_key", "chunks"),
             plain_text_fallback=bool(data.get("plain_text_fallback", True)),
+            input_token_price_per_million_tokens=_price(data, INPUT_PRICE_KEY, str(path)),
+            output_token_price_per_million_tokens=_price(data, OUTPUT_PRICE_KEY, str(path)),
         )
 
 
@@ -169,6 +195,9 @@ class EvaluationConfig:
     llm_base_url: Optional[str] = None
     llm_model: Optional[str] = None
     llm_provider: Optional[str] = None
+    # Judge / question-generator token prices from llm.yaml (USD per 1M tokens)
+    llm_input_price: float = 0.0
+    llm_output_price: float = 0.0
     use_llm: bool = True
     use_ranking: bool = True
     use_lexical: bool = True
@@ -201,6 +230,8 @@ class EvaluationConfig:
         llm_base_url = None
         llm_model = None
         llm_provider = None
+        llm_input_price = 0.0
+        llm_output_price = 0.0
         if llm_path:
             try:
                 resolved = load_llm_config(llm_path, llm_entry)
@@ -208,7 +239,12 @@ class EvaluationConfig:
                 llm_base_url = resolved.get("base_url") or None
                 llm_model = resolved.get("model") or None
                 llm_provider = resolved.get("provider") or None
+                llm_input_price = float(resolved.get("input_price") or 0.0)
+                llm_output_price = float(resolved.get("output_price") or 0.0)
             except Exception as exc:
+                # A malformed price is a config error, not a missing credential.
+                if INPUT_PRICE_KEY in str(exc) or OUTPUT_PRICE_KEY in str(exc):
+                    raise
                 # Keep going; the runner raises a clear error if no key is available
                 print(f"[warn] Could not load LLM config '{llm_path}' entry '{llm_entry}': {exc}")
 
@@ -225,6 +261,8 @@ class EvaluationConfig:
             llm_base_url=llm_base_url,
             llm_model=llm_model,
             llm_provider=llm_provider,
+            llm_input_price=llm_input_price,
+            llm_output_price=llm_output_price,
             use_llm=bool(data.get("use_llm", True)),
             use_ranking=bool(data.get("use_ranking", True)),
             use_lexical=bool(data.get("use_lexical", True)),

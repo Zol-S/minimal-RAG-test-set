@@ -708,7 +708,7 @@ def render_cost_panel(
                 help=f"Cost so far + average cost × {questions_remaining} remaining questions.",
             )
     else:
-        c4.caption("Set token prices on the configuration screen to see costs.")
+        c4.caption("Set input_token_price_per_million_tokens / output_token_price_per_million_tokens in agent.yaml and llm.yaml to see costs.")
 
     cum = usage[tok_cols].cumsum()
     series = [
