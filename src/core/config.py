@@ -34,11 +34,9 @@ DEFAULT_METRICS: Dict[str, bool] = {
     "corpus_ndcg@1": True,
     "corpus_ndcg@3": True,
     "corpus_ndcg@5": True,
-    "corpus_ndcg@10": True,
     "corpus_map@1": True,
     "corpus_map@3": True,
     "corpus_map@5": True,
-    "corpus_map@10": True,
 }
 
 
@@ -185,7 +183,7 @@ class EvaluationConfig:
     metrics: Dict[str, bool] = field(default_factory=dict)
     # Ranking
     relevance_threshold: float = 0.25
-    k_values: List[int] = field(default_factory=lambda: [1, 3, 5, 10])
+    k_values: List[int] = field(default_factory=lambda: [1, 3, 5])
     # LLM judge
     llm_config_path: Optional[str] = None
     llm_entry: str = "claude_5_5"

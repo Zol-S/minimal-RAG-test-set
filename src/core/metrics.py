@@ -388,7 +388,7 @@ class RagasMetricRunner:
         model_name: str = "gpt-4o",
         embedding_model: str = "text-embedding-3-small",
         temperature: float = 0.0,
-        max_tokens: int = 2048,
+        max_tokens: int = 3072,
         enabled_metrics: Optional[Dict[str, bool]] = None,
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
