@@ -733,7 +733,7 @@ def _render_latency_cost(df: pd.DataFrame, ctx: RunContext, selected: List[str])
             c3.metric("Cost / passing answer", f"${cost.sum() / n_pass:.4f}" if n_pass else "—",
                       help=f"Total cost ÷ questions with {_label(pm)} ≥ {ctx.settings.pass_threshold:g}.")
     else:
-        st.caption("Set token prices on the configuration screen to see costs.")
+        st.caption("Set input_token_price_per_million_tokens / output_token_price_per_million_tokens in agent.yaml and llm.yaml to see costs.")
 
 
 # ---------------------------------------------------------------------------
