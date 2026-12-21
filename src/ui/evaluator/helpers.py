@@ -25,7 +25,6 @@ from generate_qa_set import (
 )
 from ui.evaluator.constants import (
     ICONS,
-    PER_QUESTION_RANKING,
     REQUIRED_COLUMNS,
     STAGE_CSS,
     STAGES,
@@ -114,18 +113,111 @@ def sample_one_for_mode(chunks_df: pd.DataFrame, mode: str) -> Optional[pd.Serie
     return row
 
 
+def gold_chunk_texts(gold_context: str, gold_chunks: Optional[Sequence[Any]]) -> List[str]:
+    """Gold chunks as a list of texts; falls back to the whole gold context."""
+    if isinstance(gold_chunks, str):
+        gold_chunks = [gold_chunks]
+    texts = [chunk_to_text(g) for g in (gold_chunks or [])]
+    texts = [t for t in texts if t]
+    if not texts and gold_context:
+        texts = [gold_context]
+    return texts
+
+
+def _ranked_relevance(
+    gold_context: str,
+    gold_answer: str,
+    retrieved_chunks: List[Dict[str, Any]],
+    relevance_threshold: float,
+    gold_chunks: Optional[Sequence[Any]],
+) -> Tuple[Dict[str, float], Dict[str, int], int]:
+    """Run scores, relevance judgements of the retrieved chunks and gold chunks found.
+
+    A retrieved chunk is relevant when it overlaps with any gold chunk (or the
+    gold answer). Returns ``(run, qrels, n_gold_found)``.
+    """
+    golds = gold_chunk_texts(gold_context, gold_chunks)
+    found = set()
+    qrels: Dict[str, int] = {}
+    run: Dict[str, float] = {}
+    for pos, c in enumerate(retrieved_chunks):
+        cid = str(c.get("chunk_id", pos)) if isinstance(c, dict) else str(pos)
+        score = chunk_score(c)
+        run[cid] = max(score, run.get(cid, score))
+        text = chunk_to_text(c)
+        hit = False
+        for gi, g in enumerate(golds):
+            if is_relevant_chunk(text, g, gold_answer, threshold=relevance_threshold):
+                found.add(gi)
+                hit = True
+        if not golds and is_relevant_chunk(text, "", gold_answer, threshold=relevance_threshold):
+            hit = True
+        if hit:
+            qrels[cid] = 1
+    return run, qrels, len(found) if golds else 0
+
+
+def chunk_relevance_flags(
+    gold_chunks: Optional[Sequence[Any]],
+    gold_answer: str,
+    retrieved_chunks: Sequence[Any],
+    relevance_threshold: float = 0.25,
+) -> List[bool]:
+    """Per retrieved chunk (in the given order): does it overlap with a gold chunk
+    or the gold answer? Same heuristic as the ranking metrics."""
+    golds = gold_chunk_texts("", gold_chunks)
+    flags = []
+    for c in retrieved_chunks:
+        text = chunk_to_text(c)
+        targets = golds or [""]
+        flags.append(
+            any(
+                is_relevant_chunk(text, g, gold_answer, threshold=relevance_threshold)
+                for g in targets
+            )
+        )
+    return flags
+
+
+def first_relevant_rank(
+    gold_context: str,
+    gold_answer: str,
+    retrieved_chunks: List[Dict[str, Any]],
+    relevance_threshold: float = 0.25,
+    gold_chunks: Optional[Sequence[Any]] = None,
+) -> Optional[int]:
+    """1-based rank (by retrieval score, ties in retrieval order) of the first
+    relevant retrieved chunk; 0 when nothing relevant was retrieved; None when
+    no chunks were retrieved at all."""
+    if not retrieved_chunks:
+        return None
+    run, qrels, _ = _ranked_relevance(
+        gold_context, gold_answer, retrieved_chunks, relevance_threshold, gold_chunks
+    )
+    ordered = sorted(run.items(), key=lambda kv: -kv[1])  # stable → retrieval order on ties
+    for rank, (cid, _) in enumerate(ordered, start=1):
+        if cid in qrels:
+            return rank
+    return 0
+
+
 def score_per_question_ranking(
     gold_context: str,
     gold_answer: str,
     retrieved_chunks: List[Dict[str, Any]],
     k_values: Sequence[int] = (1, 3, 5, 10),
     relevance_threshold: float = 0.25,
+    gold_chunks: Optional[Sequence[Any]] = None,
 ) -> Dict[str, MetricResult]:
     """
     Score ranking metrics for a *single* question.
 
-    Gold chunk text is treated as the only relevant document; relevance of each
-    retrieved chunk is decided by ``is_relevant_chunk``.
+    Relevance of each retrieved chunk is decided by ``is_relevant_chunk`` against
+    every gold chunk. Gold chunks that were *not* retrieved are still counted as
+    relevant documents, so the nDCG ideal ranking and the MAP denominator include
+    them. When chunks were retrieved but none is relevant every metric is 0.0
+    (a retrieval miss), not missing. Metrics are missing only when nothing was
+    retrieved or ``ranx`` is unavailable.
     """
     names = ["mrr", "map"] + [f"ndcg@{k}" for k in k_values]
     if not HAS_RANX or not retrieved_chunks:
@@ -135,20 +227,21 @@ def score_per_question_ranking(
     from ranx import evaluate as ranx_evaluate
 
     t0 = time.perf_counter()
-    qrels: Dict[str, int] = {}
-    run: Dict[str, float] = {}
-    for pos, c in enumerate(retrieved_chunks):
-        cid = str(c.get("chunk_id", pos))
-        score = chunk_score(c)
-        run[cid] = max(score, run.get(cid, score))
-        if is_relevant_chunk(
-            chunk_to_text(c), gold_context, gold_answer, threshold=relevance_threshold
-        ):
-            qrels[cid] = 1
-
+    run, qrels, n_found = _ranked_relevance(
+        gold_context, gold_answer, retrieved_chunks, relevance_threshold, gold_chunks
+    )
+    n_gold = len(gold_chunk_texts(gold_context, gold_chunks))
     latency = (time.perf_counter() - t0) * 1000.0
-    if not qrels or not run:
-        return {n: MetricResult(latency_ms=latency / max(len(names), 1)) for n in names}
+    per_metric_ms = latency / max(len(names), 1)
+
+    if not run:
+        return {n: MetricResult(latency_ms=per_metric_ms) for n in names}
+    if not qrels:
+        return {n: MetricResult(value=0.0, latency_ms=per_metric_ms) for n in names}
+
+    # Gold chunks that were never retrieved: relevant, but absent from the run.
+    for i in range(max(n_gold - n_found, 0)):
+        qrels[f"__missed_gold_{i}"] = 1
 
     try:
         results = ranx_evaluate(
@@ -162,16 +255,11 @@ def score_per_question_ranking(
             val = float(results.get(n, np.nan))
             out[n] = MetricResult(
                 value=None if np.isnan(val) else val,
-                latency_ms=latency / len(names),
-                confidence=0.85,
-                margin_of_error=0.02,
+                latency_ms=per_metric_ms,
             )
         return out
     except Exception as exc:
-        return {
-            n: MetricResult(latency_ms=latency / len(names), error=str(exc))
-            for n in names
-        }
+        return {n: MetricResult(latency_ms=per_metric_ms, error=str(exc)) for n in names}
 
 
 def all_metrics_meet_moe(
@@ -180,17 +268,31 @@ def all_metrics_meet_moe(
     confidence: float,
     target_moe: float,
 ) -> bool:
-    """True when worst-case MoE (σ=0.5) for every selected metric is ≤ target."""
-    n = len(results)
-    if n <= 0:
+    """True when the worst-case MoE (σ=0.5) of every selected metric is ≤ target.
+
+    Each metric's MoE uses its own sample size: the number of rows where it has
+    a value (failed agent calls and errored metrics do not count). Metrics that
+    have produced no value at all are ignored, but at least one must have.
+    """
+    if not results:
         return False
-    moe = margin_of_error(n, confidence, PESSIMISTIC_STDEV)
-    if np.isnan(moe) or moe > target_moe:
-        return False
+    checked = 0
     for key in metric_keys:
-        if key not in PER_QUESTION_RANKING and not any(
-            key in r and r[key] is not None and not (isinstance(r[key], float) and np.isnan(r[key]))
-            for r in results
-        ):
+        n = 0
+        for r in results:
+            v = r.get(key)
+            if v is None:
+                continue
+            try:
+                if np.isnan(float(v)):
+                    continue
+            except (TypeError, ValueError):
+                continue
+            n += 1
+        if n == 0:
             continue
-    return True
+        checked += 1
+        moe = margin_of_error(n, confidence, PESSIMISTIC_STDEV)
+        if np.isnan(moe) or moe > target_moe:
+            return False
+    return checked > 0

@@ -3,8 +3,10 @@
 These panels sit alongside the original charts in ``charts.py`` (which are left
 unchanged) and are re-rendered after every evaluated question:
 
-1. Score cards       – running mean ± CI per selected metric (observed σ),
-                       Δ vs the previous run and questions needed for the target MoE.
+1. Metric summary    – mean ± CI per selected metric (observed σ), Δ vs the
+                       previous run and questions needed for the target MoE
+                       (``compute_metric_summary``; drives the MoE stop estimate
+                       and the post-run tabs).
 2. Failure-mode map  – mean score per metric × failure mode, plus abstention rates.
 3. Convergence       – running mean with a confidence band, one panel per metric.
 4. Attribution       – retrieval miss / generation miss / hallucination / correct.
@@ -161,7 +163,7 @@ def _top_chunk_text(chunks: Any) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 1. Score cards
+# 1. Metric summary
 # ---------------------------------------------------------------------------
 def compute_metric_summary(
     df: pd.DataFrame,
@@ -206,63 +208,6 @@ def compute_metric_summary(
             }
         )
     return pd.DataFrame(rows)
-
-
-def render_score_cards(
-    df: pd.DataFrame,
-    selected: Sequence[str],
-    confidence: float,
-    target_moe: Optional[float],
-    baseline: Optional[pd.DataFrame] = None,
-) -> None:
-    metrics = score_metrics(df, selected)
-    if not metrics:
-        return
-    summary = compute_metric_summary(df, metrics, confidence, target_moe, baseline)
-    if summary.empty:
-        return
-    st.subheader("Scores so far")
-    caption = (
-        f"Mean ± {confidence * 100:.0f}% confidence interval using the observed σ "
-        "of each metric."
-    )
-    if baseline is not None:
-        caption += " Δ compares with the previous run stored in the output file."
-    st.caption(caption)
-
-    per_row = 4
-    records = summary.to_dict("records")
-    for start in range(0, len(records), per_row):
-        cols = st.columns(per_row)
-        for col, r in zip(cols, records[start : start + per_row]):
-            ci = (
-                f"CI {r['ci_low']:.3f}–{r['ci_high']:.3f} · n={r['n']}"
-                if not np.isnan(r["ci_low"])
-                else f"n={r['n']}"
-            )
-            delta = None
-            if r["baseline_mean"] is not None and pd.notna(r["baseline_mean"]):
-                delta = f"{r['mean'] - r['baseline_mean']:+.3f}"
-            col.metric(
-                r["label"],
-                f"{r['mean']:.3f}",
-                delta=delta,
-                delta_color="inverse" if r["lower_is_better"] else "normal",
-                help=ci,
-            )
-            col.caption(ci)
-
-    if target_moe:
-        table = summary[["label", "n", "std", "moe", "n_needed"]].rename(
-            columns={
-                "label": "metric",
-                "std": "observed σ",
-                "moe": "observed MoE (±)",
-                "n_needed": f"questions needed for ±{target_moe:g}",
-            }
-        )
-        with st.expander("Observed margin of error per metric", expanded=False):
-            st.dataframe(table, width="stretch", hide_index=True)
 
 
 # ---------------------------------------------------------------------------
