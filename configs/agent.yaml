@@ -2,6 +2,10 @@
 # The evaluator / Streamlit UI will call this HTTP service for every question.
 
 agent:
+  provider: openai/gpt-6-luna
+  model: gpt-6-luna
+  input_token_price_per_million_tokens: 0.1
+  output_token_price_per_million_tokens: 0.5
   # --- HTTP settings ---
   # Full URL of the agent endpoint
   url: "http://localhost:8000/"
