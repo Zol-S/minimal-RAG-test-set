@@ -42,7 +42,7 @@ from ui.evaluator.theme import apply_theme, render_theme_footer  # noqa: E402
 # Page config
 # ---------------------------------------------------------------------------
 st.set_page_config(
-    page_title="On-the-Fly Evaluator",
+    page_title="minimal RAG tester v1.0",
     page_icon="🧪",
     layout="wide",
     initial_sidebar_state="expanded",

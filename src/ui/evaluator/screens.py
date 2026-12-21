@@ -162,7 +162,7 @@ def screen_1(cli: argparse.Namespace) -> None:
 # Screen 2 — metrics + stop criteria
 # ---------------------------------------------------------------------------
 def screen_2() -> None:
-    st.markdown('<div class="main-header">🧪 On-the-Fly Evaluator</div>', unsafe_allow_html=True)
+    st.markdown('<div class="main-header">minimal RAG tester v1.0</div>', unsafe_allow_html=True)
     st.markdown(
         '<div class="sub-header">Metrics and stop criteria</div>',
         unsafe_allow_html=True,
@@ -289,7 +289,7 @@ def screen_2() -> None:
 # Screen 3 — live evaluation
 # ---------------------------------------------------------------------------
 def screen_3() -> None:
-    st.markdown('<div class="main-header">🧪 On-the-Fly Evaluator</div>', unsafe_allow_html=True)
+    st.markdown('<div class="main-header">minimal RAG tester v1.0</div>', unsafe_allow_html=True)
     st.markdown(
         '<div class="sub-header">Live evaluation</div>',
         unsafe_allow_html=True,

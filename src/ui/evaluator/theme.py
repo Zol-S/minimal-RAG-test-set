@@ -257,7 +257,7 @@ def render_theme_footer() -> None:
     with st.container(key="otf_footer"):
         left, right = st.columns([4, 1])
         with left:
-            st.markdown("On-the-Fly Evaluator")
+            st.markdown("minimal RAG tester v1.0")
         with right:
             st.toggle("Dark theme", key=THEME_KEY)
         st.html(_vars_css(theme_name()))
