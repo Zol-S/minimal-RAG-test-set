@@ -29,13 +29,16 @@ from ui.evaluator.constants import (
 )
 from ui.evaluator.helpers import (
     all_metrics_meet_moe,
+    first_relevant_rank,
     format_eta,
+    gold_chunk_texts,
     render_stage_pipe,
     sample_one_for_mode,
     score_per_question_ranking,
     validate_chunks_csv,
 )
 from ui.evaluator.live_panels import (
+    NEGATIVE_MODE,
     DashboardSettings,
     RunHealth,
     compute_metric_summary,
@@ -45,11 +48,10 @@ from ui.evaluator.live_panels import (
     render_pass_rate,
     render_run_health,
     render_score_by_mode,
-    render_score_cards,
     score_metrics,
 )
 from ui.evaluator.paths import PROJECT_ROOT
-from ui.evaluator.post_run import render_post_run_tabs
+from ui.evaluator.post_run import RunContext, render_post_run_tabs
 
 
 def _truncate(text: str, limit: int) -> str:
@@ -370,7 +372,6 @@ def screen_3() -> None:
     progress_bar = st.progress(0.0, text="Starting…")
     stage_ph = st.empty()
     status = st.empty()
-    scores_ph = st.empty()
     moe_ph = st.empty()
     latency_ph = st.empty()
     type_ph = st.empty()
@@ -388,6 +389,7 @@ def screen_3() -> None:
     mode_idx = 0
     health = RunHealth()
     gen_usage: List[Dict[str, float]] = []  # question-generator tokens, aligned with ``results``
+    skip_log: List[Dict[str, Any]] = []  # one entry per skipped iteration
 
     def _render_health(key: str) -> None:
         with health_ph.container():
@@ -397,6 +399,7 @@ def screen_3() -> None:
 
     def _skip(reason: str, mode_name: str) -> None:
         health.skip(reason, mode_name)
+        skip_log.append({"attempt": health.attempted, "type": mode_name, "reason": reason})
         _render_health(f"live_health_skip_{health.attempted}")
 
     t_start = time.perf_counter()
@@ -506,14 +509,21 @@ def screen_3() -> None:
                     chunks=list(resp.chunks or []),
                 )
 
-            if per_q_ranking_enabled and ev.agent_success:
+            # Unsupported questions have no answer in the corpus, so there is
+            # no relevant chunk to rank: ranking metrics stay empty for them.
+            rank_chunks = None
+            if ev.agent_success and mode != NEGATIVE_MODE:
+                rank_chunks = ev.chunks or [
+                    {"text": c, "score": 1.0, "chunk_id": str(i)} for i, c in enumerate(ev.contexts)
+                ]
+            if per_q_ranking_enabled and rank_chunks is not None:
                 ranking = score_per_question_ranking(
                     gold_context=gold_context,
                     gold_answer=answer,
-                    retrieved_chunks=ev.chunks
-                    or [{"text": c, "score": 1.0, "chunk_id": str(i)} for i, c in enumerate(ev.contexts)],
+                    retrieved_chunks=rank_chunks,
                     k_values=eval_cfg.k_values,
                     relevance_threshold=eval_cfg.relevance_threshold,
+                    gold_chunks=gold_chunks,
                 )
                 for name in per_q_ranking_enabled:
                     if name in ranking:
@@ -521,6 +531,18 @@ def screen_3() -> None:
 
             flat = ev.to_flat_dict()
             flat["type"] = mode
+            flat["gold_chunks"] = gold_chunk_texts(gold_context, gold_chunks)
+            flat["first_relevant_rank"] = (
+                first_relevant_rank(
+                    gold_context,
+                    answer,
+                    rank_chunks,
+                    relevance_threshold=eval_cfg.relevance_threshold,
+                    gold_chunks=gold_chunks,
+                )
+                if rank_chunks is not None
+                else None
+            )
             results.append(flat)
             gen_usage.append(row_gen_usage)
             timings.append(
@@ -569,14 +591,6 @@ def screen_3() -> None:
                 )
             else:
                 questions_remaining = n_target - done
-            with scores_ph.container():
-                render_score_cards(
-                    live_df,
-                    selected,
-                    confidence,
-                    target_moe if use_moe_stop else None,
-                    baseline=baseline_df,
-                )
             with mode_scores_ph.container():
                 render_score_by_mode(live_df, selected, FAILURE_MODES, key_prefix=f"live_ms_{done}")
             with convergence_ph.container():
@@ -616,12 +630,34 @@ def screen_3() -> None:
     finally:
         st.session_state["is_running"] = False
 
+    skips_path = out_path.with_name(out_path.stem + "_skipped.csv")
+    if skip_log or skips_path.exists():
+        # Always rewritten (header only when nothing was skipped) so a file left
+        # by an earlier run never describes this one.
+        write_csv_atomic(pd.DataFrame(skip_log, columns=["attempt", "type", "reason"]), skips_path)
+    if skip_log:
+        st.caption(f"Skipped iterations ({len(skip_log)}) → `{skips_path}`")
+
     if results:
         final_df = pd.DataFrame(results)
         st.session_state["live_results"] = final_df
         write_csv_atomic(final_df, out_path)
         st.success(f"Wrote {len(final_df)} rows → `{out_path}`")
-        render_post_run_tabs(final_df)
+        render_post_run_tabs(
+            final_df,
+            RunContext(
+                selected=list(selected),
+                confidence=confidence,
+                settings=dash,
+                modes=list(FAILURE_MODES),
+                attempted=health.attempted,
+                skip_log=list(skip_log),
+                timings=pd.DataFrame(timings),
+                gen_usage=list(gen_usage),
+                baseline=baseline_df,
+                relevance_threshold=float(eval_cfg.relevance_threshold),
+            ),
+        )
 
     if st.button("← Back to configuration"):
         st.session_state["screen"] = 2
