@@ -167,6 +167,7 @@ _BASE_CSS = """
 [data-testid="stPlotlyChart"]{background:var(--otf-surface);border:1px solid var(--otf-border);
   border-radius:18px;overflow:hidden;box-shadow:var(--otf-shadow)}
 .js-plotly-plot .main-svg .xtick text,.js-plotly-plot .main-svg .ytick text,
+.js-plotly-plot .main-svg .y2tick text,.js-plotly-plot .main-svg .g-y2title text,
 .js-plotly-plot .main-svg .g-xtitle text,.js-plotly-plot .main-svg .g-ytitle text{fill:var(--otf-muted)!important}
 .js-plotly-plot .main-svg .gtitle,.js-plotly-plot .main-svg .legendtext,
 .js-plotly-plot .main-svg .legendtitletext{fill:var(--otf-text)!important}
@@ -181,6 +182,9 @@ _BASE_CSS = """
 [class*="_lat_line"] .scatterlayer .trace:nth-child(3) .points path,[class*="_lat_line"] .legend .traces:nth-child(3) .legendpoints path{fill:var(--otf-series-3)!important;stroke:var(--otf-series-3)!important}
 [class*="_lat_line"] .scatterlayer .trace:nth-child(4) .js-line,[class*="_lat_line"] .legend .traces:nth-child(4) .js-line{stroke:var(--otf-series-4)!important}
 [class*="_lat_line"] .scatterlayer .trace:nth-child(4) .points path,[class*="_lat_line"] .legend .traces:nth-child(4) .legendpoints path{fill:var(--otf-series-4)!important;stroke:var(--otf-series-4)!important}
+/* evaluation is the only trace on the right-hand axis, so it is the first child there */
+[class*="_lat_line"] .xy2 .scatterlayer .trace:nth-child(1) .js-line{stroke:var(--otf-series-3)!important}
+[class*="_lat_line"] .xy2 .scatterlayer .trace:nth-child(1) .points path{fill:var(--otf-series-3)!important;stroke:var(--otf-series-3)!important}
 [data-testid="stDataFrame"],[data-testid="stTable"]{border:1px solid var(--otf-df-border);border-radius:12px;overflow:hidden}
 
 /* ---------- progress ---------- */

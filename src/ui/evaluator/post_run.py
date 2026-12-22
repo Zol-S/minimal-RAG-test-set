@@ -892,7 +892,10 @@ def _render_drilldown(df: pd.DataFrame, ctx: RunContext, selected: List[str]) ->
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
+@st.fragment
 def render_post_run_tabs(df: pd.DataFrame, ctx: Optional[RunContext] = None) -> None:
+    """Draw the tabs. Runs as a fragment: using a widget in a tab redraws only the
+    tabs, whereas a full script rerun on Screen 3 would start a new evaluation."""
     if df is None or df.empty:
         return
     ctx = ctx or RunContext()
