@@ -29,6 +29,7 @@ def render_latency_charts(timings: pd.DataFrame, key_prefix: str = "live") -> No
 
     ``timings`` has one row per processed question with a ``row`` column
     (1-based processing order) and the columns named in ``TIMING_SERIES``.
+    Question generation and agent response use the left y-axis, evaluation the right.
     """
     if timings is None or timings.empty:
         return
@@ -44,11 +45,20 @@ def render_latency_charts(timings: pd.DataFrame, key_prefix: str = "live") -> No
                     name=name,
                     line=dict(color=color, width=2),
                     marker=dict(size=5),
+                    yaxis="y2" if col == "evaluation_s" else "y",
                 )
             )
     fig.update_layout(
         xaxis_title="Question # (processed order)",
-        yaxis_title="Elapsed time (s)",
+        yaxis_title="Question generation / agent response (s)",
+        yaxis2=dict(
+            title=dict(text="Evaluation (s)", font=dict(color=palette()["muted"])),
+            tickfont=dict(color=palette()["muted"]),
+            overlaying="y",
+            side="right",
+            showgrid=False,
+            tickmode="auto",
+        ),
         height=360,
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
         margin=dict(t=40, b=40),
