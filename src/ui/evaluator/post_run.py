@@ -22,6 +22,7 @@ unit-tested without Streamlit; the ``render_*`` functions draw them.
 from __future__ import annotations
 
 import ast
+import html
 import math
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -870,9 +871,12 @@ def _render_drilldown(df: pd.DataFrame, ctx: RunContext, selected: List[str]) ->
                 )
                 st.markdown("**Retrieved chunks**")
                 for j, (c, flag) in enumerate(zip(chunks, flags), start=1):
-                    tag = "" if flag is None else ("✅ relevant · " if flag else "▫️ not relevant · ")
+                    tag = "" if flag is None else (
+                        '<i class="fa-solid fa-circle-check"></i> relevant · ' if flag
+                        else '<i class="fa-solid fa-circle-xmark"></i> not relevant · '
+                    )
                     score_txt = c.get("score") if isinstance(c, dict) else None
-                    st.caption(f"{j}. {tag}score {score_txt}")
+                    st.caption(f"{j}. {tag}score {html.escape(str(score_txt))}", unsafe_allow_html=True)
                     st.text(_truncate(chunk_to_text(c), 600))
             golds = _parse_list(row.get("gold_chunks"))
             if golds:
@@ -902,14 +906,15 @@ def render_post_run_tabs(df: pd.DataFrame, ctx: Optional[RunContext] = None) -> 
     selected = [m for m in (ctx.selected or infer_selected(df)) if m in df.columns]
     tabs = st.tabs(
         [
-            "📊 Overview",
-            "🔎 Retrieval",
-            "✍️ Generation",
-            "🧩 Failure modes",
-            "⏱️ Latency & cost",
-            "🩺 Metric diagnostics",
-            "🔬 Drill-down",
-        ]
+            "Overview",
+            "Retrieval",
+            "Generation",
+            "Failure modes",
+            "Latency & cost",
+            "Metric diagnostics",
+            "Drill-down",
+        ],
+        key="otf_post_tabs",  # tab icons are set per position in theme.py
     )
     renderers = [
         lambda: _render_overview(df, ctx, selected),

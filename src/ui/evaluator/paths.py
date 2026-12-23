@@ -8,6 +8,8 @@ from pathlib import Path
 
 SRC_ROOT = Path(__file__).resolve().parents[2]       # .../src
 PROJECT_ROOT = Path(__file__).resolve().parents[3]   # .../
+# Font Awesome Free "robot" (solid), filled with the theme's amber
+ROBOT_ICON = Path(__file__).resolve().parent / "assets" / "robot.svg"
 
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))

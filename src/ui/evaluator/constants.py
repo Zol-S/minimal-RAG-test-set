@@ -35,7 +35,9 @@ METRIC_CATALOG = [
 PER_QUESTION_RANKING = {"mrr", "map", "ndcg@1", "ndcg@3", "ndcg@5", "ndcg@10"}
 
 STAGES = ["Generating question", "Querying agent", "Evaluating answer"]
-ICONS = ["❓", "🤖", "⚖️"]
+# Font Awesome Free (solid) icon names
+ICONS = ["circle-question", "robot", "scale-balanced"]
+DONE_ICON = "circle-check"
 STAGE_CSS = """
 <style>
 .pipe{display:flex;align-items:center;gap:10px;margin:12px 0;flex-wrap:wrap}
