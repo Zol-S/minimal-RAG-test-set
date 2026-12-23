@@ -140,6 +140,8 @@ def _vars_css(name: str) -> str:
 _BASE_CSS = """
 <style>
 @import url("https://fonts.googleapis.com/css2?family=Source+Sans+3:wght@400;600;700&family=JetBrains+Mono:wght@400;500&display=swap");
+@import url("https://cdnjs.cloudflare.com/ajax/libs/font-awesome/7.3.1/css/fontawesome.min.css");
+@import url("https://cdnjs.cloudflare.com/ajax/libs/font-awesome/7.3.1/css/solid.min.css");
 /* ---------- page ---------- */
 .stApp{
   background:radial-gradient(1200px 500px at 50% -120px,var(--otf-glow),transparent 70%),var(--otf-bg);
@@ -201,6 +203,16 @@ _BASE_CSS = """
 [data-testid="stTab"] p{color:var(--otf-muted)!important}
 [data-testid="stTab"][aria-selected="true"] p{color:var(--otf-heading)!important;font-weight:600}
 [data-testid="stTab"][aria-selected="true"]>div:not([data-testid]){background:var(--otf-amber)!important}
+/* ---------- post-run tab icons (Font Awesome Free, solid) ---------- */
+.st-key-otf_post_tabs [data-testid="stTab"] p::before{font-family:"Font Awesome 7 Free";font-weight:900;
+  color:var(--otf-accent);margin-right:.45em}
+.st-key-otf_post_tabs [data-testid="stTab"]:nth-of-type(1) p::before{content:"\\f200"} /* chart-pie */
+.st-key-otf_post_tabs [data-testid="stTab"]:nth-of-type(2) p::before{content:"\\f002"} /* magnifying-glass */
+.st-key-otf_post_tabs [data-testid="stTab"]:nth-of-type(3) p::before{content:"\\f304"} /* pen */
+.st-key-otf_post_tabs [data-testid="stTab"]:nth-of-type(4) p::before{content:"\\f12e"} /* puzzle-piece */
+.st-key-otf_post_tabs [data-testid="stTab"]:nth-of-type(5) p::before{content:"\\f2f2"} /* stopwatch */
+.st-key-otf_post_tabs [data-testid="stTab"]:nth-of-type(6) p::before{content:"\\f0f1"} /* stethoscope */
+.st-key-otf_post_tabs [data-testid="stTab"]:nth-of-type(7) p::before{content:"\\f610"} /* microscope */
 /* ---------- buttons ---------- */
 [data-testid="stBaseButton-secondary"]{background:var(--otf-surface)!important;border:1px solid var(--otf-border)!important;
   border-radius:12px;min-height:44px}

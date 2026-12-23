@@ -263,6 +263,26 @@ class QuestionGenerator:
             "elapsed_time": elapsed,
         }
 
+    def ping(self, message: str = "Hello") -> str:
+        """Send a plain message to the LLM and return its reply (connection test)."""
+        if litellm is None:
+            raise RuntimeError("litellm is not installed. Install it with: uv sync")
+
+        kwargs: Dict[str, Any] = {}
+        if self.api_key:
+            kwargs["api_key"] = self.api_key
+        if self.api_base:
+            kwargs["api_base"] = self.api_base
+        response = litellm.completion(
+            model=self.model,
+            max_tokens=self.max_tokens,
+            messages=[{"role": "user", "content": message}],
+            timeout=self.timeout,
+            num_retries=self.num_retries,
+            **kwargs,
+        )
+        return (response.choices[0].message.content or "").strip()
+
     def generate(self, df: pd.DataFrame) -> pd.DataFrame:
         """
         Generate a question/answer pair for every row.

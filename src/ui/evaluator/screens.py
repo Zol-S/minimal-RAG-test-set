@@ -33,6 +33,7 @@ from ui.evaluator.helpers import (
     first_relevant_rank,
     format_eta,
     gold_chunk_texts,
+    probe_llm,
     render_stage_pipe,
     sample_one_for_mode,
     score_per_question_ranking,
@@ -169,6 +170,14 @@ def screen_1(cli: argparse.Namespace) -> None:
             except Exception as exc:
                 st.error(f"Agent probe error: {exc}")
                 st.session_state["agent_ok"] = False
+
+        if st.button("Test LLM", type="secondary"):
+            try:
+                with st.spinner("Calling the LLM…"):
+                    model, reply, latency_ms = probe_llm(eval_cfg_path)
+                st.success(f"LLM OK · {model} · latency {latency_ms:.0f} ms · answer: {_truncate(reply, 120)}")
+            except Exception as exc:
+                st.error(f"LLM probe error: {exc}")
 
     if st.button("Next → Configure evaluation", type="primary"):
         st.session_state["screen"] = 2

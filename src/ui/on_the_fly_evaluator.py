@@ -35,6 +35,7 @@ if str(_SRC_ROOT) not in sys.path:
 import streamlit as st  # noqa: E402
 
 from ui.evaluator.cli import parse_cli_args  # noqa: E402
+from ui.evaluator.paths import ROBOT_ICON  # noqa: E402
 from ui.evaluator.screens import screen_1, screen_2, screen_3  # noqa: E402
 from ui.evaluator.theme import apply_theme, render_theme_footer  # noqa: E402
 
@@ -43,7 +44,7 @@ from ui.evaluator.theme import apply_theme, render_theme_footer  # noqa: E402
 # ---------------------------------------------------------------------------
 st.set_page_config(
     page_title="minimal RAG tester v1.0",
-    page_icon="🧪",
+    page_icon=str(ROBOT_ICON),
     layout="wide",
     initial_sidebar_state="expanded",
 )

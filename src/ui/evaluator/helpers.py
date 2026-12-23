@@ -15,8 +15,10 @@ from typing import (
 import numpy as np
 import pandas as pd
 
+from core.config import EvaluationConfig, load_llm_config
 from core.data_prep import chunk_score, chunk_to_text, is_relevant_chunk
 from core.metrics import HAS_RANX, MetricResult
+from core.question_generator import QuestionGenerator
 from generate_qa_set import (
     sample_cross_section,
     sample_multiple,
@@ -24,12 +26,14 @@ from generate_qa_set import (
     sample_stratified,
 )
 from ui.evaluator.constants import (
+    DONE_ICON,
     ICONS,
     REQUIRED_COLUMNS,
     STAGE_CSS,
     STAGES,
 )
 from ui.common import PESSIMISTIC_STDEV, margin_of_error
+from ui.evaluator.paths import PROJECT_ROOT
 
 
 # ---------------------------------------------------------------------------
@@ -51,8 +55,8 @@ def render_stage_pipe(placeholder, active: int) -> None:
     parts = []
     for i, (s, ic) in enumerate(zip(STAGES, ICONS)):
         cls = "done" if i < active else "active" if i == active else ""
-        mark = "✅" if i < active else ic
-        parts.append(f'<div class="node {cls}">{mark}<br>{s}</div>')
+        mark = DONE_ICON if i < active else ic
+        parts.append(f'<div class="node {cls}"><i class="fa-solid fa-{mark}"></i><br>{s}</div>')
     placeholder.markdown(
         STAGE_CSS
         + '<div class="pipe">'
@@ -60,6 +64,28 @@ def render_stage_pipe(placeholder, active: int) -> None:
         + "</div>",
         unsafe_allow_html=True,
     )
+
+
+def probe_llm(eval_cfg_path: str) -> Tuple[str, str, float]:
+    """Send "Hello" to the LLM selected in evaluation.yaml.
+
+    Uses the same model, key and base URL as question generation. Unlike a run,
+    a missing llm.yaml or entry raises here instead of falling back to a default
+    model. Returns (model, reply, latency in ms).
+    """
+    cfg = EvaluationConfig.from_yaml(eval_cfg_path, base_dir=PROJECT_ROOT)
+    if cfg.llm_config_path:
+        load_llm_config(cfg.llm_config_path, cfg.llm_entry)
+    generator = QuestionGenerator(
+        model=cfg.llm_provider or cfg.llm_model or "gpt-4o",
+        api_key=cfg.llm_api_key,
+        api_base=cfg.llm_base_url,
+        timeout=30.0,
+        num_retries=0,
+    )
+    start = time.perf_counter()
+    reply = generator.ping()
+    return generator.model, reply, (time.perf_counter() - start) * 1000
 
 
 def validate_chunks_csv(df: pd.DataFrame) -> Tuple[bool, str]:
