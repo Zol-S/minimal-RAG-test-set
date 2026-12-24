@@ -11,9 +11,12 @@ When the page is loaded, it should check if the input CSV file (passed as input 
 Screen 2
 Show the following form elements:
 - **Metrics section** — individual checkboxes for every supported metric, initialized from `evaluation.yaml` when possible. 
+- **Question types** - which failure modes to generate questions for (all by default)
 - Show the following options:
 	- **Number of test cases** if this option is selected, the a number of test cases are evaluated
-	- **Until reach confidence** if this option is selected, then a confidence with the usual confidence scores and a margin of error becomes available.
+	- **Until reach confidence** if this option is selected, then a confidence with the usual confidence scores and a margin of error becomes available. The target applies to
+		- **Each question type** (default): the number of questions per type comes from `configs/sd_priors.csv`, either for all metrics together (Bonferroni correction) or for each metric on its own. The sampling plan is shown before the run.
+		- **All question types pooled**: quick check with worst-case σ = 0.5
 - **Run evaluation** button, if clicked then proceed to Screen 3
 
 Screen 3
@@ -69,7 +72,7 @@ for i in range(n_iter):
   - Mean generation-metric latency
   - Mean end-to-end metric latency
 - **Mean scores by question type** scatter (score vs sample size `n`, coloured by type, symbol by group: retrieval / generation / end-to-end)
-- Live **Margin of Error** cards (worst-case σ = 0.5): processed rows, confidence level, ± MoE
+- Live **Margin of Error** cards (worst-case σ = 0.5): processed rows, confidence level, ± MoE; with a target per question type, the progress of every type instead
 
 The UI prevents starting a second evaluation while one is running (`is_running` session flag). Results are appended to the output file (same name as the input CSV), into the output folder.
 

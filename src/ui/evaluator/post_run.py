@@ -8,7 +8,8 @@ Seven tabs, rendered once a run has finished:
                        chapter / source, context precision vs recall, n_contexts.
 3. Generation        – faithfulness vs correctness quadrants, attribution,
                        score distributions and abstention.
-4. Failure modes     – metric × mode heatmap with n per cell, pass rate by mode.
+4. Failure modes     – target status per question type (runs with a target per type),
+                       metric × mode heatmap with n per cell, pass rate by mode.
 5. Latency & cost    – stage percentiles, agent latency by mode and vs context
                        size, judge cost per metric, cost per (passing) question.
 6. Metric diagnostics– Spearman correlation, missing / error rate, convergence,
@@ -62,6 +63,7 @@ from ui.evaluator.live_panels import (
     render_attribution,
     render_convergence,
     score_metrics,
+    type_weighted_mean,
 )
 from ui.evaluator.theme import colorway, latency_colors, palette, style_fig
 
@@ -98,6 +100,13 @@ class RunContext:
     gen_usage: Optional[List[Dict[str, float]]] = None
     baseline: Optional[pd.DataFrame] = None
     relevance_threshold: float = 0.25
+    # ``PlanTracker.metric_status``; set only when the target applied to each question type
+    target_status: Optional[pd.DataFrame] = None
+
+    @property
+    def weight_by_type(self) -> bool:
+        """Types have different sizes by design, so overall scores average the type means."""
+        return self.target_status is not None
 
 
 # ---------------------------------------------------------------------------
@@ -326,7 +335,10 @@ def _render_overview(df: pd.DataFrame, ctx: RunContext, selected: List[str]) -> 
 
     metrics = score_metrics(df, selected)
     c1, c2 = st.columns(2)
-    hs = health_score(df.assign(**{m: _num(df, m) for m in metrics}), metrics)
+    if ctx.weight_by_type:
+        hs = health_score(pd.DataFrame([{m: type_weighted_mean(df, m)[0] for m in metrics}]), metrics)
+    else:
+        hs = health_score(df.assign(**{m: _num(df, m) for m in metrics}), metrics)
     c1.markdown(
         f"<div style='font-size:0.9rem;color:{palette()['muted']}'>Health score</div>"
         f"<div style='font-size:2.2rem;font-weight:700;color:{health_color(hs)}'>"
@@ -339,20 +351,36 @@ def _render_overview(df: pd.DataFrame, ctx: RunContext, selected: List[str]) -> 
         v = _num(df, pm).dropna()
         k = int((v >= ctx.settings.pass_threshold).sum())
         lo, hi = wilson_interval(k, len(v), ctx.confidence)
-        c2.metric("Pass rate", f"{k / len(v) * 100:.0f}%" if len(v) else "—")
-        if len(v):
+        by_mode = (
+            compute_pass_by_mode(df, pm, ctx.settings.pass_threshold, ctx.confidence)
+            if ctx.weight_by_type
+            else pd.DataFrame()
+        )
+        if not by_mode.empty:
+            c2.metric("Pass rate", f"{by_mode['rate'].mean() * 100:.0f}%")
+            c2.caption(
+                f"{_label(pm)} ≥ {ctx.settings.pass_threshold:g} · n={len(v)} · "
+                "average of the pass rates per question type"
+            )
+        else:
+            c2.metric("Pass rate", f"{k / len(v) * 100:.0f}%" if len(v) else "—")
+        if len(v) and by_mode.empty:
             c2.caption(
                 f"{_label(pm)} ≥ {ctx.settings.pass_threshold:g} · n={len(v)} · "
                 f"{ctx.confidence * 100:.0f}% Wilson CI {lo * 100:.0f}–{hi * 100:.0f}%"
             )
 
-    summary = compute_metric_summary(df, metrics, ctx.confidence, None, ctx.baseline)
+    summary = compute_metric_summary(
+        df, metrics, ctx.confidence, None, ctx.baseline, weight_by_type=ctx.weight_by_type
+    )
     if summary.empty:
         return
     st.subheader("Metric means")
     st.caption(
         f"Mean with {ctx.confidence * 100:.0f}% confidence interval (observed σ). "
         "◇ marks the previous run stored in the output file, when there is one."
+        + (" Every question type counts equally: scores are the average of the type means."
+           if ctx.weight_by_type else "")
     )
     summary = summary.iloc[::-1]
     labels = [f"{r.label} {'↓' if r.lower_is_better else '↑'}" for r in summary.itertuples()]
@@ -577,7 +605,49 @@ def _render_generation(df: pd.DataFrame, ctx: RunContext, selected: List[str]) -
 # ---------------------------------------------------------------------------
 # 4. Failure modes
 # ---------------------------------------------------------------------------
+def _render_target_status(status: pd.DataFrame) -> None:
+    """Target per question type and controlled metric, and a check of the σ used."""
+    st.subheader("Target status per question type")
+    st.dataframe(
+        pd.DataFrame(
+            {
+                "Question type": status["type"],
+                "Metric": [_label(m) for m in status["metric"]],
+                "Mean": status["mean"],
+                "MoE (±)": status["moe"],
+                "n": status["n"],
+                "Needed": status["needed"],
+                "Target met": status["met"],
+                "σ used": status["sigma"],
+                "σ from": status["source"],
+                "σ in this run (upper limit)": status["observed_upper"],
+            }
+        ).round(4),
+        width="stretch", hide_index=True,
+    )
+    st.caption(
+        "The MoE uses the σ that set the sample size, including the Bonferroni correction when "
+        "all metrics had to meet the target together. The last column is the upper limit of the "
+        "95% bootstrap interval of σ over all questions of this run."
+    )
+    if not status["met"].all():
+        st.warning(
+            "The target was not met for: "
+            + ", ".join(dict.fromkeys(status.loc[~status["met"], "type"]))
+            + ". These types reached their attempt limit first."
+        )
+    high = status[status["met"] & ~status["holds"]]
+    if not high.empty:
+        st.warning(
+            "σ in this run is higher than expected, so the real margin of error may be wider than the target for: "
+            + "; ".join(f"{r.type} – {_label(r.metric)}" for r in high.itertuples())
+            + "."
+        )
+
+
 def _render_failure_modes(df: pd.DataFrame, ctx: RunContext, selected: List[str]) -> None:
+    if ctx.target_status is not None and not ctx.target_status.empty:
+        _render_target_status(ctx.target_status)
     metrics = score_metrics(df, selected)
     means, counts = compute_score_by_mode_n(df, metrics, ctx.modes)
     p = palette()
@@ -786,7 +856,7 @@ def _render_diagnostics(df: pd.DataFrame, ctx: RunContext, selected: List[str]) 
 
     render_convergence(df, selected, ctx.confidence, key_prefix="post_conv")
 
-    summary = compute_metric_summary(df, metrics, ctx.confidence)
+    summary = compute_metric_summary(df, metrics, ctx.confidence, weight_by_type=ctx.weight_by_type)
     if not summary.empty:
         st.subheader("Observed margin of error")
         rows = []
@@ -799,7 +869,7 @@ def _render_diagnostics(df: pd.DataFrame, ctx: RunContext, selected: List[str]) 
                 "observed σ": r.std,
                 "MoE (±)": r.moe,
             }
-            if r.metric in PER_QUESTION_RANKING:
+            if r.metric in PER_QUESTION_RANKING and not ctx.weight_by_type:
                 lo, hi = bootstrap_ci(_num(df, r.metric), ctx.confidence)
                 row["CI"] = f"{lo:.3f}–{hi:.3f} (bootstrap)"
             else:
@@ -807,7 +877,9 @@ def _render_diagnostics(df: pd.DataFrame, ctx: RunContext, selected: List[str]) 
             rows.append(row)
         st.dataframe(pd.DataFrame(rows).round(4), width="stretch", hide_index=True)
         st.caption(
-            "MoE uses each metric's observed σ. Ranking metrics are not normally distributed "
+            "Mean over question types with equal weight; the MoE combines the observed σ of each type."
+            if ctx.weight_by_type
+            else "MoE uses each metric's observed σ. Ranking metrics are not normally distributed "
             "per question, so their CI is a percentile bootstrap of the mean."
         )
 

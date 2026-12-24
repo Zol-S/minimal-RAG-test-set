@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from core.question_generator import QUESTION_PROMPTS
+from core.sampling_plan import JOINT, PER_METRIC
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -33,6 +34,15 @@ METRIC_CATALOG = [
 ]
 
 PER_QUESTION_RANKING = {"mrr", "map", "ndcg@1", "ndcg@3", "ndcg@5", "ndcg@10"}
+
+# "Until reach confidence": what the target applies to, and how a sample is sized
+SCOPE_PER_TYPE = "Each question type"
+SCOPE_POOLED = "All question types pooled"
+STRATEGY_LABELS = {JOINT: "All metrics together", PER_METRIC: "Each metric on its own"}
+# Runs with a target per question type redraw the live charts after every question
+# up to the first number, then only once per interval
+CHARTS_EVERY_QUESTION = 100
+CHART_INTERVAL = 10
 
 STAGES = ["Generating question", "Querying agent", "Evaluating answer"]
 # Font Awesome Free (solid) icon names

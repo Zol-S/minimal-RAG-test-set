@@ -52,6 +52,7 @@ project/
 ├── configs/
 │   ├── agent.yaml          # How to call the RAG agent (HTTP)
 │   ├── evaluation.yaml     # LLM / ranking / lexical switches (no per-metric flags)
+│   ├── sd_priors.csv       # SD estimates per metric × question type (sample sizes)
 │   ├── llm.yaml            # API keys + model entries (gitignored secrets)
 │   └── llm.example.yaml
 ├── src/
@@ -286,6 +287,19 @@ claude_5_5:
   # base_url required if used with Ragas (OpenAI-compatible proxy)
 ```
 
+### `configs/sd_priors.csv`
+
+Standard deviations (SD) of the per-question scores, measured in three domains (IT, medical, legal). The on-the-fly evaluator uses them to decide how many questions each question type needs.
+
+| Column | Description |
+|--------|-------------|
+| `metric` / `type` / `domain` | Metric key, question type and domain of the estimate |
+| `n` / `sd` | Number of valid scores and their SD |
+| `sd_upper` | Upper limit of the 95 % bootstrap confidence interval of the SD |
+| `needs_pilot` | `true` when the SD differed significantly between domains (Bonferroni-corrected), so it is estimated again in every run |
+
+To add a domain, append its rows. The app uses the highest `sd_upper` over the domains.
+
 ---
 
 ## 🛠️ Scripts & CLI arguments
@@ -401,6 +415,31 @@ The live dashboard also supports **Continue from existing output** (sidebar chec
 
 ---
 
+### 📊 `src/ui/on_the_fly_evaluator.py` (minimal RAG tester)
+
+```bash
+uv run streamlit run src/ui/on_the_fly_evaluator.py -- --input-csv path/to/chunks.csv
+```
+
+**Stop rules** (Screen 2)
+
+| Stop rule | Target applies to | Behaviour |
+|-----------|-------------------|-----------|
+| **Number of test cases** | — | Fixed number of questions, spread evenly over the selected question types |
+| **Until reach confidence** | **Each question type** (default) | Every question type runs until its own target margin of error is met |
+| **Until reach confidence** | **All question types pooled** | Quick check: one sample for all types with $\sigma = 0.5$ for every metric |
+
+With a target per question type, each type needs $n = (z \cdot \sigma / e)^2$ valid scores, where $e$ is the target margin of error:
+
+- **All metrics together** (default): all metrics of a type meet the target at the same time. The metric with the largest $\sigma$ sets $n$, and $z$ is Bonferroni-corrected for the number of metrics.
+- **Each metric on its own**: no correction. Choose this when you care about one specific metric.
+
+$\sigma$ is the highest `sd_upper` in `configs/sd_priors.csv`. For `needs_pilot` cells it is estimated again from the first 100 valid scores of the run, which also count towards the result; $n$ is then updated once. Metrics without an estimate (ranking, lexical, Context Precision, Noise Sensitivity) are reported but do not influence $n$, unless no other metric is selected; then the worst case is used ($\sigma = 0.5$).
+
+Questions without a valid score do not count. A question type stops at its attempt limit (1.5 × the questions needed by default) even if the target is not met; the results then say so. After the first 100 questions the live charts are redrawn every 10 questions; the progress table and the output CSV are always up to date. Overall scores of these runs are the average of the question-type means, because the types have different sizes.
+
+---
+
 ### 📊 `src/metric_visualizer.py` (post-hoc dashboard)
 
 | Argument | Required | Default | Description |
@@ -462,4 +501,4 @@ Only the `question`, `answer` (gold), `type` / `source` / `chapter` (when presen
 - Ranking relevance is a heuristic (token overlap ≥ threshold with gold context or gold answer). Tune `ranking.relevance_threshold` in `evaluation.yaml` if needed.
 - For multi-chunk generation types, sampled chunks are joined with `|` before being sent to the LLM.
 - API keys are read from `configs/llm.yaml` (and injected into the environment for SDKs that only look there).
-- Worst-case margin of error in the live UI assumes scores in $[0,1]$ and $\sigma = 0.5$ (Bernoulli upper bound). It is independent of the per-metric heuristic MoE columns written by the evaluator.
+- Worst-case margin of error in the live UI (and in the pooled stop rule of the on-the-fly evaluator) assumes scores in $[0,1]$ and $\sigma = 0.5$ (Bernoulli upper bound). It is independent of the per-metric heuristic MoE columns written by the evaluator.

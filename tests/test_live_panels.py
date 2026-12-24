@@ -19,6 +19,7 @@ from ui.evaluator.live_panels import (
     compute_worst_questions,
     is_abstention,
     pass_metric,
+    type_weighted_mean,
 )
 
 
@@ -125,3 +126,13 @@ def test_pass_rate_and_worst(results):
     assert pr["overall"] == 0.25 and pr["by_mode"] == {"single-hop": 0.5, "multi-hop": 0.0}
     worst = compute_worst_questions(results, "answer_accuracy", k=2)
     assert list(worst["#"]) == [2, 3]
+
+
+def test_type_weighted_mean_ignores_type_sizes():
+    df = pd.DataFrame({"type": ["a"] * 4 + ["b"] * 2, "m": [1.0, 1.0, 0.0, 1.0, 0.0, 0.5]})
+    mean, se = type_weighted_mean(df, "m")
+    assert mean == pytest.approx((0.75 + 0.25) / 2)
+    assert se == pytest.approx(math.sqrt(0.25 / 4 + 0.125 / 2) / 2)
+    row = compute_metric_summary(df, ["m"], 0.95, weight_by_type=True).iloc[0]
+    assert row["mean"] == pytest.approx(0.5) and row["moe"] == pytest.approx(1.95996 * se)
+    assert compute_metric_summary(df, ["m"], 0.95).iloc[0]["mean"] == pytest.approx(3.5 / 6)

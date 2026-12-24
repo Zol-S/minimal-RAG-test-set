@@ -23,7 +23,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -165,14 +165,35 @@ def _top_chunk_text(chunks: Any) -> str:
 # ---------------------------------------------------------------------------
 # 1. Metric summary
 # ---------------------------------------------------------------------------
+def type_weighted_mean(df: pd.DataFrame, metric: str) -> Tuple[float, float]:
+    """Average of the question-type means of ``metric`` and its standard error.
+
+    Types without a score are left out. The standard error is NaN when a type has
+    a single score. Without a ``type`` column every row counts equally.
+    """
+    s = _num(df, metric)
+    types = df["type"] if "type" in df.columns else pd.Series("all", index=df.index)
+    g = s.dropna().groupby(types)
+    n, means, var = g.count(), g.mean(), g.var(ddof=1)
+    if means.empty:
+        return float("nan"), float("nan")
+    return float(means.mean()), float(np.sqrt((var / n).sum(skipna=False)) / len(means))
+
+
 def compute_metric_summary(
     df: pd.DataFrame,
     metrics: Sequence[str],
     confidence: float,
     target_moe: Optional[float] = None,
     baseline: Optional[pd.DataFrame] = None,
+    weight_by_type: bool = False,
 ) -> pd.DataFrame:
-    """Mean, observed σ, CI, MoE and questions needed per metric."""
+    """Mean, observed σ, CI, MoE and questions needed per metric.
+
+    With ``weight_by_type`` the mean is the average of the question-type means and
+    the MoE follows from the σ and n of each type, so types with more questions do
+    not dominate the score.
+    """
     z = _z(confidence)
     rows = []
     for m in metrics:
@@ -183,6 +204,9 @@ def compute_metric_summary(
         mean = float(s.mean())
         std = float(s.std(ddof=1)) if n > 1 else float("nan")
         moe = z * std / math.sqrt(n) if n > 1 else float("nan")
+        if weight_by_type:
+            mean, se = type_weighted_mean(df, m)
+            moe = z * se
         n_needed = (
             int(math.ceil((z * std / target_moe) ** 2))
             if target_moe and n > 1 and std > 0
@@ -192,6 +216,8 @@ def compute_metric_summary(
         if baseline is not None and m in baseline.columns:
             b = _num(baseline, m).dropna()
             base_mean = float(b.mean()) if not b.empty else None
+            if base_mean is not None and weight_by_type:
+                base_mean = type_weighted_mean(baseline, m)[0]
         rows.append(
             {
                 "metric": m,

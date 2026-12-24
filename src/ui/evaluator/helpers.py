@@ -19,6 +19,7 @@ from core.config import EvaluationConfig, load_llm_config
 from core.data_prep import chunk_score, chunk_to_text, is_relevant_chunk
 from core.metrics import HAS_RANX, MetricResult
 from core.question_generator import QuestionGenerator
+from core.sampling_plan import TypePlan, build_plan, load_sd_priors
 from generate_qa_set import (
     sample_cross_section,
     sample_multiple,
@@ -28,12 +29,14 @@ from generate_qa_set import (
 from ui.evaluator.constants import (
     DONE_ICON,
     ICONS,
+    PER_QUESTION_RANKING,
     REQUIRED_COLUMNS,
     STAGE_CSS,
     STAGES,
 )
 from ui.common import PESSIMISTIC_STDEV, margin_of_error
-from ui.evaluator.paths import PROJECT_ROOT
+from ui.evaluator.live_panels import NEGATIVE_MODE
+from ui.evaluator.paths import PROJECT_ROOT, SD_PRIORS_CSV
 
 
 # ---------------------------------------------------------------------------
@@ -288,13 +291,36 @@ def score_per_question_ranking(
         return {n: MetricResult(latency_ms=per_metric_ms, error=str(exc)) for n in names}
 
 
+def sampling_plan(
+    types: Sequence[str],
+    selected: Sequence[str],
+    confidence: float,
+    target_moe: float,
+    strategy: str,
+) -> List[TypePlan]:
+    """Sample size per question type from the SD estimates in ``sd_priors.csv``.
+
+    Unsupported questions have no relevant chunk, so they never get ranking scores.
+    """
+    return build_plan(
+        types,
+        selected,
+        load_sd_priors(SD_PRIORS_CSV),
+        confidence,
+        target_moe,
+        strategy,
+        not_applicable={(NEGATIVE_MODE, m) for m in PER_QUESTION_RANKING},
+    )
+
+
 def all_metrics_meet_moe(
     results: List[Dict[str, Any]],
     metric_keys: Sequence[str],
     confidence: float,
     target_moe: float,
 ) -> bool:
-    """True when the worst-case MoE (σ=0.5) of every selected metric is ≤ target.
+    """Stop rule for all question types pooled: True when the worst-case MoE
+    (σ=0.5) of every selected metric is ≤ target.
 
     Each metric's MoE uses its own sample size: the number of rows where it has
     a value (failed agent calls and errored metrics do not count). Metrics that

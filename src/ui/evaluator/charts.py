@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from typing import Dict, Sequence
+from typing import Dict, List, Sequence
 
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+from core.sampling_plan import TypePlan
+from ui.evaluator.live_panels import METRIC_LABELS
 from ui.evaluator.theme import latency_colors, palette, style_fig
 from ui.common import margin_of_error
 
@@ -105,3 +107,56 @@ def render_moe_cards(n: int, confidence: float, target_moe: float) -> None:
     c2.metric("Confidence level", f"{confidence * 100:.0f}%")
     c3.metric("Current MoE (±)", f"{moe:.4f}" if not np.isnan(moe) else "—")
     c4.metric("Target MoE", f"{target_moe:.4f}")
+
+
+def render_type_progress(status: pd.DataFrame, confidence: float, target_moe: float) -> None:
+    """Progress of every question type towards its own target (``PlanTracker.type_status``)."""
+    st.subheader("Progress per question type")
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Types finished", f"{int((status['status'] == 'Target met').sum())} / {len(status)}")
+    c2.metric("Confidence level", f"{confidence * 100:.0f}%")
+    c3.metric("Target MoE (±)", f"{target_moe:.3f}")
+    st.dataframe(
+        pd.DataFrame(
+            {
+                "Question type": status["type"],
+                "Status": status["status"],
+                "Progress": status["progress"],
+                "Valid scores": status["valid"],
+                "Needed": status["needed"],
+                "Attempts": [f"{a} / {b}" for a, b in zip(status["attempts"], status["max_attempts"])],
+                "Current MoE (±)": status["moe"],
+                "Largest σ": [METRIC_LABELS.get(m, m) for m in status["governing_metric"]],
+            }
+        ),
+        width="stretch",
+        hide_index=True,
+        column_config={
+            "Progress": st.column_config.ProgressColumn(
+                format="percent", min_value=0, max_value=1, color=palette()["accent_fill"]
+            ),
+            "Valid scores": st.column_config.NumberColumn(
+                help="Scores of the controlled metric with the fewest valid values."
+            ),
+            "Current MoE (±)": st.column_config.NumberColumn(format="%.3f"),
+        },
+    )
+
+
+def render_plan_preview(plan: List[TypePlan]) -> None:
+    """Questions needed per question type before the run starts."""
+    st.dataframe(
+        pd.DataFrame(
+            {
+                "Question type": [p.type for p in plan],
+                "Questions needed": [p.n for p in plan],
+                "Largest σ": [METRIC_LABELS.get(p.governing_metric, p.governing_metric) for p in plan],
+                "σ used": [p.sigma[p.governing_metric] for p in plan],
+                "σ from": [p.source[p.governing_metric] for p in plan],
+                "Pilot for": [", ".join(METRIC_LABELS.get(m, m) for m in p.pilot_pending) or "—" for p in plan],
+            }
+        ),
+        width="stretch",
+        hide_index=True,
+        column_config={"σ used": st.column_config.NumberColumn(format="%.3f")},
+    )

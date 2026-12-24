@@ -7,7 +7,7 @@ import asyncio
 import dataclasses
 import time
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import pandas as pd
 import streamlit as st
@@ -18,15 +18,23 @@ from core.data_prep import cell_text
 from core.evaluator import _TELEMETRY_KEYS, OnTheFlyEvaluator, RowEvaluation
 from core.question_generator import QuestionGenerator
 from core.results_io import resolve_output_path, write_csv_atomic
+from core.sampling_plan import JOINT, PILOT_SIZE, STRATEGIES, PlanTracker
 from ui.evaluator.charts import (
     render_failure_mode_counts,
     render_latency_charts,
     render_moe_cards,
+    render_plan_preview,
+    render_type_progress,
 )
 from ui.evaluator.constants import (
+    CHART_INTERVAL,
+    CHARTS_EVERY_QUESTION,
     FAILURE_MODES,
     METRIC_CATALOG,
     PER_QUESTION_RANKING,
+    SCOPE_PER_TYPE,
+    SCOPE_POOLED,
+    STRATEGY_LABELS,
 )
 from ui.evaluator.helpers import (
     all_metrics_meet_moe,
@@ -36,10 +44,12 @@ from ui.evaluator.helpers import (
     probe_llm,
     render_stage_pipe,
     sample_one_for_mode,
+    sampling_plan,
     score_per_question_ranking,
     validate_chunks_csv,
 )
 from ui.evaluator.live_panels import (
+    METRIC_LABELS,
     NEGATIVE_MODE,
     DashboardSettings,
     RunHealth,
@@ -187,6 +197,76 @@ def screen_1(cli: argparse.Namespace) -> None:
 # ---------------------------------------------------------------------------
 # Screen 2 — metrics + stop criteria
 # ---------------------------------------------------------------------------
+def _per_type_target(selected: List[str], question_types: List[str], confidence: float) -> bool:
+    """Settings and preview of the sampling plan; False when it cannot be run."""
+    strategy = st.radio(
+        "The target must hold for",
+        options=list(STRATEGIES),
+        format_func=STRATEGY_LABELS.get,
+        captions=[
+            "Within a question type, all metrics meet the target at the same time. The "
+            "metric with the largest σ sets the sample size, with a Bonferroni correction.",
+            "Each metric meets the target when looked at alone. Needs fewer questions; "
+            "choose this when you care about one specific metric.",
+        ],
+        key="sampling_strategy",
+    )
+    target = st.number_input(
+        "Target margin of error (±)",
+        min_value=0.001,
+        max_value=0.5,
+        value=0.10,
+        step=0.005,
+        format="%.3f",
+        key="target_moe_per_type",
+        help="Margin of error of the mean score within every question type.",
+    )
+    factor = st.number_input(
+        "Attempt limit per question type (× questions needed)",
+        min_value=1.0,
+        max_value=5.0,
+        value=1.5,
+        step=0.5,
+        help="Questions without a valid score do not count towards the target. A question "
+        "type is stopped at this limit even if its target is not reached.",
+    )
+    st.session_state["target_moe"] = float(target)
+    st.session_state["sampling_strategy_run"] = strategy
+    st.session_state["attempt_factor"] = float(factor)
+    st.session_state["use_moe_stop"] = False
+    st.session_state["use_plan_stop"] = True
+    if not selected or not question_types:
+        return False
+
+    try:
+        plan = sampling_plan(question_types, selected, confidence, float(target), strategy)
+    except (OSError, ValueError) as exc:
+        st.error(f"Could not read the σ estimates: {exc}")
+        return False
+    if not plan:
+        st.warning("The selected metrics give no score for the selected question types.")
+        return False
+    st.markdown("**Sampling plan**")
+    tracker = PlanTracker(plan, confidence, float(target), strategy, float(factor))
+    c1, c2 = st.columns(2)
+    c1.metric("Questions needed", f"{tracker.planned:,}")
+    c2.metric("At most", f"{sum(tracker.max_attempts(p.type) for p in plan):,}")
+    render_plan_preview(plan)
+    if any(p.pilot_pending for p in plan):
+        st.caption(
+            f"Pilot: σ differed between domains for these metrics, so it is estimated again from "
+            f"the first {PILOT_SIZE} scores of this run. The number of questions can change then."
+        )
+    controlled = {m for p in plan for m in p.sigma}
+    report_only = [METRIC_LABELS[m] for m in selected if m not in controlled]
+    if report_only:
+        st.caption("Reported, but without influence on the sample size (no σ estimate): " + ", ".join(report_only) + ".")
+    left_out = [t for t in question_types if t not in tracker.plan]
+    if left_out:
+        st.caption("Not evaluated, because the selected metrics give no score for them: " + ", ".join(left_out) + ".")
+    return True
+
+
 def screen_2() -> None:
     st.markdown('<div class="main-header">minimal RAG tester v1.0</div>', unsafe_allow_html=True)
     st.markdown(
@@ -211,25 +291,39 @@ def screen_2() -> None:
                 selected.append(key)
     st.session_state["selected_metrics"] = selected
 
+    st.subheader("Question types")
+    st.session_state.setdefault("question_types_setup", st.session_state.get("question_types", FAILURE_MODES))
+    question_types = st.multiselect(
+        "Question types",
+        options=FAILURE_MODES,
+        label_visibility="collapsed",
+        key="question_types_setup",
+    )
+    question_types = [m for m in FAILURE_MODES if m in question_types]
+    st.session_state["question_types"] = question_types
+    if not question_types:
+        st.warning("Select at least one question type.")
+
     st.subheader("Stop criteria")
     mode = st.radio(
         "Stop rule",
         options=["Number of test cases", "Until reach confidence"],
         captions=[
-            "Runs a fixed number of test cases, then stops. Failure modes are used "
+            "Runs a fixed number of test cases, then stops. The question types are used "
             "in turn, so the questions are spread evenly across them. Choose this "
             "when you want a predictable run time and cost, for example a quick "
             "smoke test or a run you will compare with an earlier one of the same size.",
-            "Keeps generating and scoring questions until the worst-case margin of "
-            "error (σ = 0.5) of every selected metric is at or below the target at "
-            "the chosen confidence level, so the scores are statistically reliable "
-            "without guessing a sample size up front. A tighter target or higher "
-            "confidence needs more questions; the safety maximum stops the run "
-            "even if the target is never reached.",
+            "Keeps generating and scoring questions until the margin of error is at or "
+            "below the target at the chosen confidence level, so the scores are "
+            "statistically reliable without guessing a sample size up front. A tighter "
+            "target or higher confidence needs more questions; a safety limit stops "
+            "the run even if the target is never reached.",
         ],
         label_visibility="collapsed",
         key="stop_mode",
     )
+    can_run = bool(selected and question_types)
+    st.session_state["use_plan_stop"] = False
     if mode == "Number of test cases":
         n_cases = st.number_input("Number of test cases", min_value=1, value=20, step=1)
         st.session_state["n_cases"] = int(n_cases)
@@ -242,26 +336,41 @@ def screen_2() -> None:
             format_func=lambda x: f"{x * 100:.0f}%",
             key="moe_conf_setup",
         )
-        target = st.number_input(
-            "Target margin of error (±)",
-            min_value=0.001,
-            max_value=0.5,
-            value=0.05,
-            step=0.005,
-            format="%.3f",
-            help="Stop when worst-case MoE (σ=0.5) ≤ this value for every selected metric.",
-        )
-        max_cases = st.number_input(
-            "Safety max test cases",
-            min_value=1,
-            value=200,
-            step=10,
-            help="Hard upper bound so a run cannot loop forever.",
+        scope = st.radio(
+            "The target applies to",
+            options=[SCOPE_PER_TYPE, SCOPE_POOLED],
+            captions=[
+                "Every question type gets its own sample size, based on the standard "
+                "deviations (σ) measured in other domains.",
+                "Quick check: one sample for all question types, using σ = 0.5 for every "
+                "metric. Results per type are less precise than the target.",
+            ],
+            key="stop_scope",
         )
         st.session_state["moe_confidence"] = float(conf)
-        st.session_state["target_moe"] = float(target)
-        st.session_state["n_cases"] = int(max_cases)
-        st.session_state["use_moe_stop"] = True
+        if scope == SCOPE_POOLED:
+            target = st.number_input(
+                "Target margin of error (±)",
+                min_value=0.001,
+                max_value=0.5,
+                value=0.05,
+                step=0.005,
+                format="%.3f",
+                key="target_moe_pooled",
+                help="Stop when worst-case MoE (σ=0.5) ≤ this value for every selected metric.",
+            )
+            max_cases = st.number_input(
+                "Safety max test cases",
+                min_value=1,
+                value=200,
+                step=10,
+                help="Hard upper bound so a run cannot loop forever.",
+            )
+            st.session_state["target_moe"] = float(target)
+            st.session_state["n_cases"] = int(max_cases)
+            st.session_state["use_moe_stop"] = True
+        else:
+            can_run = _per_type_target(selected, question_types, float(conf)) and can_run
 
     with st.expander("Dashboard settings", expanded=False):
         prev: DashboardSettings = st.session_state.get("dashboard_settings") or DashboardSettings()
@@ -310,7 +419,7 @@ def screen_2() -> None:
             st.session_state["screen"] = 1
             st.rerun()
     with c2:
-        if st.button("Run evaluation →", type="primary", disabled=not selected):
+        if st.button("Run evaluation →", type="primary", disabled=not can_run):
             st.session_state["screen"] = 3
             st.rerun()
 
@@ -336,6 +445,8 @@ def screen_3() -> None:
     selected = st.session_state.get("selected_metrics") or []
     n_target = int(st.session_state.get("n_cases", 20))
     use_moe_stop = bool(st.session_state.get("use_moe_stop", False))
+    use_plan_stop = bool(st.session_state.get("use_plan_stop", False))
+    question_types = st.session_state.get("question_types") or list(FAILURE_MODES)
     confidence = float(st.session_state.get("moe_confidence", 0.95))
     target_moe = float(st.session_state.get("target_moe", 0.05))
     agent_cfg_path = st.session_state["agent_cfg_path"]
@@ -349,6 +460,19 @@ def screen_3() -> None:
     except Exception as exc:
         st.error(f"Config error: {exc}")
         return
+
+    tracker: Optional[PlanTracker] = None
+    if use_plan_stop:
+        strategy = st.session_state.get("sampling_strategy_run", JOINT)
+        try:
+            plan = sampling_plan(question_types, selected, confidence, target_moe, strategy)
+        except (OSError, ValueError) as exc:
+            st.error(f"Could not read the σ estimates: {exc}")
+            return
+        tracker = PlanTracker(
+            plan, confidence, target_moe, strategy, float(st.session_state.get("attempt_factor", 1.5))
+        )
+        question_types = list(tracker.plan)
 
     metric_selection = {k: (k in selected) for k, *_ in METRIC_CATALOG}
     eval_selection = {
@@ -384,8 +508,18 @@ def screen_3() -> None:
         st.error(str(exc))
         return
 
-    st.caption(f"Output → `{out_path}` · stop: {'MoE ≤ ' + str(target_moe) if use_moe_stop else str(n_target) + ' cases'}")
+    if tracker is not None:
+        stop_label = f"MoE ≤ {target_moe:g} in every question type"
+    elif use_moe_stop:
+        stop_label = f"MoE ≤ {target_moe}"
+    else:
+        stop_label = f"{n_target} cases"
+    st.caption(f"Output → `{out_path}` · stop: {stop_label}")
     st.caption("The output file is updated during the evaluation: it is rewritten after every evaluated question.")
+    if tracker is not None and tracker.planned > CHARTS_EVERY_QUESTION:
+        st.caption(
+            f"After {CHARTS_EVERY_QUESTION} questions the charts are redrawn every {CHART_INTERVAL} questions."
+        )
 
     # Previous run in the same output file (read before it is overwritten) → Δ on score cards.
     baseline_df = None
@@ -413,9 +547,7 @@ def screen_3() -> None:
 
     results: List[Dict[str, Any]] = []
     timings: List[Dict[str, float]] = []
-    generated_per_mode: Dict[str, int] = {m: 0 for m in FAILURE_MODES}
-    mode_cycle = list(FAILURE_MODES)
-    mode_idx = 0
+    generated_per_mode: Dict[str, int] = {m: 0 for m in question_types}
     health = RunHealth()
     gen_usage: List[Dict[str, float]] = []  # question-generator tokens, aligned with ``results``
     skip_log: List[Dict[str, Any]] = []  # one entry per skipped iteration
@@ -431,13 +563,19 @@ def screen_3() -> None:
         skip_log.append({"attempt": health.attempted, "type": mode_name, "reason": reason})
         _render_health(f"live_health_skip_{health.attempted}")
 
+    def _next_mode() -> Optional[str]:
+        """Question type of the next attempt; None when the run is over."""
+        if tracker is not None:
+            return tracker.next_type()
+        if health.attempted >= n_target:
+            return None
+        return question_types[health.attempted % len(question_types)]
+
     t_start = time.perf_counter()
     st.session_state["is_running"] = True
 
     try:
-        for i in range(n_target):
-            mode = mode_cycle[mode_idx % len(mode_cycle)]
-            mode_idx += 1
+        while (mode := _next_mode()) is not None:
             health.attempted += 1
 
             render_stage_pipe(stage_ph, 0)
@@ -573,6 +711,8 @@ def screen_3() -> None:
                 else None
             )
             results.append(flat)
+            if tracker is not None:
+                tracker.record(mode, flat)
             gen_usage.append(row_gen_usage)
             timings.append(
                 {
@@ -586,62 +726,80 @@ def screen_3() -> None:
             done = len(results)
             elapsed = time.perf_counter() - t_start
             rate = done / elapsed if elapsed > 0 else 0
-            remaining = (n_target - done) / rate if rate > 0 and not use_moe_stop else 0
-            pct = min(1.0, done / n_target) if n_target else 0.0
+            if tracker is not None:
+                expected = done + tracker.remaining
+                remaining = tracker.remaining / rate if rate > 0 else 0
+            else:
+                expected = n_target
+                remaining = (n_target - done) / rate if rate > 0 and not use_moe_stop else 0
+            pct = min(1.0, done / expected) if expected else 0.0
             progress_bar.progress(
                 pct,
                 text=(
-                    f"{done}/{n_target} ({pct * 100:.1f}%) · "
+                    f"{done}/{expected} ({pct * 100:.1f}%) · "
                     f"elapsed {format_eta(elapsed)} · ETA {format_eta(remaining)}"
                 ),
             )
             live_df = pd.DataFrame(results)
             st.session_state["live_results"] = live_df
             with moe_ph.container():
-                render_moe_cards(done, confidence, target_moe)
-            with latency_ph.container():
-                render_latency_charts(pd.DataFrame(timings), key_prefix=f"live_{done}")
-            with type_ph.container():
-                render_failure_mode_counts(
-                    generated_per_mode, FAILURE_MODES, key_prefix=f"live_type_{done}"
-                )
+                if tracker is not None:
+                    render_type_progress(tracker.type_status(), confidence, target_moe)
+                else:
+                    render_moe_cards(done, confidence, target_moe)
+            # Redrawing every chart gets slower with each question, so long runs with a
+            # target per question type update them less often.
+            if (
+                tracker is None
+                or done <= CHARTS_EVERY_QUESTION
+                or done % CHART_INTERVAL == 0
+                or tracker.remaining == 0
+            ):
+                with latency_ph.container():
+                    render_latency_charts(pd.DataFrame(timings), key_prefix=f"live_{done}")
+                with type_ph.container():
+                    render_failure_mode_counts(
+                        generated_per_mode, question_types, key_prefix=f"live_type_{done}"
+                    )
 
-            # Additional live panels (the original charts above are unchanged).
-            summary = compute_metric_summary(
-                live_df,
-                score_metrics(live_df, selected),
-                confidence,
-                target_moe if use_moe_stop else None,
-            )
-            if use_moe_stop:
-                needed = [int(v) for v in summary.get("n_needed", pd.Series(dtype=float)).dropna()]
-                questions_remaining = (
-                    min(max(needed) - done, n_target - done) if needed else n_target - done
-                )
-            else:
-                questions_remaining = n_target - done
-            with mode_scores_ph.container():
-                render_score_by_mode(live_df, selected, FAILURE_MODES, key_prefix=f"live_ms_{done}")
-            with convergence_ph.container():
-                render_convergence(live_df, selected, confidence, key_prefix=f"live_conv_{done}")
-            with attribution_ph.container():
-                render_attribution(
-                    live_df, FAILURE_MODES, dash.signal_threshold, key_prefix=f"live_attr_{done}"
-                )
-            with pass_ph.container():
-                render_pass_rate(
-                    live_df, selected, FAILURE_MODES, dash.pass_threshold, key_prefix=f"live_pass_{done}"
-                )
-            _render_health(f"live_health_{done}")
-            with cost_ph.container():
-                render_cost_panel(
+                # Additional live panels (the original charts above are unchanged).
+                summary = compute_metric_summary(
                     live_df,
-                    selected,
-                    dash,
-                    gen_usage,
-                    max(questions_remaining, 0),
-                    key_prefix=f"live_cost_{done}",
+                    score_metrics(live_df, selected),
+                    confidence,
+                    target_moe if use_moe_stop else None,
                 )
+                if tracker is not None:
+                    questions_remaining = tracker.remaining
+                elif use_moe_stop:
+                    needed = [int(v) for v in summary.get("n_needed", pd.Series(dtype=float)).dropna()]
+                    questions_remaining = (
+                        min(max(needed) - done, n_target - done) if needed else n_target - done
+                    )
+                else:
+                    questions_remaining = n_target - done
+                with mode_scores_ph.container():
+                    render_score_by_mode(live_df, selected, question_types, key_prefix=f"live_ms_{done}")
+                with convergence_ph.container():
+                    render_convergence(live_df, selected, confidence, key_prefix=f"live_conv_{done}")
+                with attribution_ph.container():
+                    render_attribution(
+                        live_df, question_types, dash.signal_threshold, key_prefix=f"live_attr_{done}"
+                    )
+                with pass_ph.container():
+                    render_pass_rate(
+                        live_df, selected, question_types, dash.pass_threshold, key_prefix=f"live_pass_{done}"
+                    )
+                _render_health(f"live_health_{done}")
+                with cost_ph.container():
+                    render_cost_panel(
+                        live_df,
+                        selected,
+                        dash,
+                        gen_usage,
+                        max(questions_remaining, 0),
+                        key_prefix=f"live_cost_{done}",
+                    )
 
             write_csv_atomic(live_df, out_path)
 
@@ -653,6 +811,18 @@ def screen_3() -> None:
                     f"(confidence {confidence * 100:.0f}%)."
                 )
                 break
+
+        if tracker is not None:
+            if tracker.all_reached:
+                status.success(
+                    f"Target MoE {target_moe:g} reached in every question type after "
+                    f"{len(results)} questions (confidence {confidence * 100:.0f}%)."
+                )
+            else:
+                missed = [t for t in tracker.plan if not tracker.reached(t)]
+                status.warning("Attempt limit reached before the target for: " + ", ".join(missed) + ".")
+            with moe_ph.container():
+                render_type_progress(tracker.type_status(), confidence, target_moe)
 
         progress_bar.progress(1.0, text=f"Done — {len(results)} question(s)")
         render_stage_pipe(stage_ph, 3)
@@ -678,13 +848,14 @@ def screen_3() -> None:
                 selected=list(selected),
                 confidence=confidence,
                 settings=dash,
-                modes=list(FAILURE_MODES),
+                modes=list(question_types),
                 attempted=health.attempted,
                 skip_log=list(skip_log),
                 timings=pd.DataFrame(timings),
                 gen_usage=list(gen_usage),
                 baseline=baseline_df,
                 relevance_threshold=float(eval_cfg.relevance_threshold),
+                target_status=tracker.metric_status() if tracker is not None else None,
             ),
         )
 

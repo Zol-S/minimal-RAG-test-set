@@ -189,6 +189,10 @@ _BASE_CSS = """
 [class*="_lat_line"] .xy2 .scatterlayer .trace:nth-child(1) .points path{fill:var(--otf-series-3)!important;stroke:var(--otf-series-3)!important}
 [data-testid="stDataFrame"],[data-testid="stTable"]{border:1px solid var(--otf-df-border);border-radius:12px;overflow:hidden}
 
+/* ---------- multiselect ---------- */
+[data-testid="stMultiSelect"] [data-rac]{background:var(--otf-surface)!important;border-color:var(--otf-border)!important}
+[data-testid="stMultiSelect"] [data-tag]{background:var(--otf-amber-soft)!important;border:1px solid var(--otf-amber);color:var(--otf-text)!important}
+
 /* ---------- progress ---------- */
 [data-testid="stProgressBarTrack"]{background:var(--otf-surface)!important;border:1px solid var(--otf-border);border-radius:999px}
 [data-testid="stProgressBarTrack"]>div{background:var(--otf-accent-fill)!important;border-radius:999px}
